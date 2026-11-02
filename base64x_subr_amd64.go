@@ -17,7 +17,10 @@
 
 package base64x
 
-// HACK: maintain these only to prevent breakchange, because sonic-go linkname these
+// HACK: maintain these only to prevent breakchange, because sonic-go linkname these.
+// They are populated by base64x_subr_native_amd64.go when the native loader is active
+// (including all Go <= 1.26 default builds where sonic's JIT is enabled), and remain 0
+// under -tags noasm, appengine, and go1.27 && goexperiment.simd.
 var (
 	_subr__b64decode uintptr
 	_subr__b64encode uintptr
