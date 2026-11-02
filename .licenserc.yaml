@@ -10,5 +10,6 @@ header:
   paths-ignore:
     - 'internal/native/avx2/*.go'
     - 'internal/native/sse/*.go'
+    - 'internal/simd/*.go'
 
   comment: on-failure
