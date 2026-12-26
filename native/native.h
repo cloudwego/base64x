@@ -340,6 +340,7 @@ static always_inline int64_t decode_block(
     const uint8_t *  ie,
     const uint8_t ** ipp,
     char **          opp,
+    const char *     oe,
     const uint8_t *  tab,
     int              mode
 ) {
@@ -385,6 +386,7 @@ static always_inline int64_t decode_block(
     }
 
 decode:
+    if (oe - op < nb - 1) goto error;
     v0 <<= 6 * (4 - nb); 
     /* ends with eof or 4 characters, decode into output */
     switch (nb) {
@@ -407,6 +409,7 @@ tail:
         if (ch != '=') goto error;
         if (++pad + nb > 4) goto error;
     }
+    if (pad + nb != 4) goto error;
     goto decode;
 #undef may_unescape
 #undef skip_newlines
@@ -452,13 +455,13 @@ static always_inline ssize_t do_b64decode(struct slice_t *out, const char *src, 
     /* decode every 32 bytes, the final round should be handled separately, because the
      * SIMD instruction performs 32-byte store, and it might store past the end of the
      * output buffer */
-    while ((ip <= ie - 32) && (op <= oe - 32)) {
+    while ((ie - ip >= 32) && (oe - op >= 32)) {
         vv = _mm256_loadu_si256(as_m256c(ip));
         vv = decode_avx2(vv, &ep, dt);
 
         /* check for invalid characters (or '=' paddings) */
         if (ep < 32) {
-            if ((dv = decode_block(ie, &ip, &op, st, mode)) != 0) {
+            if ((dv = decode_block(ie, &ip, &op, oe, st, mode)) != 0) {
                 return ib - ip - dv;
             } else {
                 continue;
@@ -475,7 +478,7 @@ static always_inline ssize_t do_b64decode(struct slice_t *out, const char *src, 
 
 scalar:
     /* handle the remaining bytes with scalar code (8 byte loop) */
-    while (ip <= ie - 8 && op <= oe - 8) {
+    while ((ie - ip >= 8) && (oe - op >= 8)) {
         uint8_t v0 = st[ip[0]];
         uint8_t v1 = st[ip[1]];
         uint8_t v2 = st[ip[2]];
@@ -487,7 +490,7 @@ scalar:
 
         /* check for invalid bytes */
         if ((v0 | v1 | v2 | v3 | v4 | v5 | v6 | v7) == 0xff) {
-            if ((dv = decode_block(ie, &ip, &op, st, mode)) != 0) {
+            if ((dv = decode_block(ie, &ip, &op, oe, st, mode)) != 0) {
                 return ib - ip - dv;
             } else {
                 continue;
@@ -513,7 +516,7 @@ scalar:
     }
 
     /* handle the remaining bytes with scalar code (4 byte loop) */
-    while (ip <= ie - 4 && op <= oe - 4) {
+    while ((ie - ip >= 4) && (oe - op >= 4)) {
         uint8_t v0 = st[ip[0]];
         uint8_t v1 = st[ip[1]];
         uint8_t v2 = st[ip[2]];
@@ -521,7 +524,7 @@ scalar:
 
         /* check for invalid bytes */
         if ((v0 | v1 | v2 | v3) == 0xff) {
-            if ((dv = decode_block(ie, &ip, &op, st, mode)) != 0) {
+            if ((dv = decode_block(ie, &ip, &op, oe, st, mode)) != 0) {
                 return ib - ip - dv;
             } else {
                 continue;
@@ -544,7 +547,7 @@ scalar:
 
     /* decode the last few bytes */
     while (ip < ie) {
-        if ((dv = decode_block(ie, &ip, &op, st, mode)) != 0) {
+        if ((dv = decode_block(ie, &ip, &op, oe, st, mode)) != 0) {
             return ib - ip - dv;
         }
     }
