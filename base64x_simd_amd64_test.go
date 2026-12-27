@@ -28,14 +28,13 @@ import (
 	"testing"
 )
 
-func TestSIMDAllTiersAndEncodings(t *testing.T) {
-	t.Logf("CPU dispatch: AVX512VBMI=%v AVX2=%v", hasAVX512VBMI, hasAVX2)
-
+func requireSIMDTier(t *testing.T) {
+	t.Helper()
 	if req := os.Getenv("BASE64X_REQUIRE_SIMD_TIER"); req != "" {
 		switch req {
 		case "avx512vbmi":
-			if !hasAVX512VBMI {
-				t.Fatalf("required SIMD tier %q not supported on this CPU", req)
+			if !hasAVX512VBMI || !hasAVX2 {
+				t.Fatalf("required SIMD tier %q not supported on this CPU (AVX512VBMI=%v AVX2=%v)", req, hasAVX512VBMI, hasAVX2)
 			}
 		case "avx2":
 			if !hasAVX2 {
@@ -45,6 +44,11 @@ func TestSIMDAllTiersAndEncodings(t *testing.T) {
 			t.Fatalf("unknown BASE64X_REQUIRE_SIMD_TIER=%q", req)
 		}
 	}
+}
+
+func TestSIMDAllTiersAndEncodings(t *testing.T) {
+	t.Logf("CPU dispatch: AVX512VBMI=%v AVX2=%v", hasAVX512VBMI, hasAVX2)
+	requireSIMDTier(t)
 
 	type tier struct {
 		name   string

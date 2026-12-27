@@ -33,7 +33,7 @@ current checkout (logging SHA-256 and Z3 version) and verifies:
    `\uXXXX`, truncated/invalid/non-ASCII escapes) and `decodeBlockScalar`
    padding rejection (`pad+nb != 4`) and emit bounds.
 5. **Anti-vacuity & targeted mutation tests (`test_mutations.py`)**:
-   verifies lemma preconditions are satisfiable and confirms that 15 specific
+   verifies lemma preconditions are satisfiable and confirms that 17 specific
    source mutations each trigger their expected verification failure (requiring
    exact `got sat, expected unsat` for Z3 counterexamples).
 

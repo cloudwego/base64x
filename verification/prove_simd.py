@@ -559,6 +559,18 @@ def verify_source(src: str, sha: str = "", commit: str = "", base64x_src: str | 
     # --- 6. Byte-Level JSON Escape Parser & Scalar Block FSM ---
     print("\n=== 6. Byte-Level unescapeJSONChar & decodeBlockScalar FSM ===")
 
+    # Bind model_unescape_json to the exact reviewed Go implementation in base64x_simd_amd64.go.
+    # Any unreviewed edit to unescapeJSONChar (e.g. changing case 'r' or v < 0x80) fails immediately.
+    m_unesc = re.search(r"func unescapeJSONChar\(src \[\]byte, pos int\) \(byte, int\) \{.*?\n\}", src, re.S)
+    require(m_unesc is not None, "Could not extract func unescapeJSONChar from Go source")
+    unesc_norm = re.sub(r"\s+", " ", m_unesc.group(0)).strip()
+    unesc_sha = hashlib.sha256(unesc_norm.encode("utf-8")).hexdigest()
+    expected_unesc_sha = "8f89a5e995b499bb76c8649b188b4f7fe87460007443e96d3ae0a45de6ce6d62"
+    require(
+        unesc_sha == expected_unesc_sha,
+        f"Go unescapeJSONChar changed without updating proof model (sha256={unesc_sha}, expected={expected_unesc_sha})",
+    )
+
     def model_unescape_json(buf: bytes, pos: int) -> tuple[int, int]:
         if pos >= len(buf):
             return 0xFF, pos

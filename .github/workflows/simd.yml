@@ -26,8 +26,8 @@ jobs:
           deps=$(go list -f '{{join .Deps "\n"}}' .)
           echo "$deps" | grep -q "sonic/loader" && { echo "ERROR: sonic/loader should not be imported on Go 1.28 default build"; exit 1; } || true
 
-      - name: Unit & Guard-Page Tests (default Go 1.28)
-        run: BASE64X_REQUIRE_SIMD_TIER=avx2 go test -count=1 -v -run 'TestSIMD' .
+      - name: Unit & Guard-Page Tests (default Go 1.28, require AVX-512VBMI + AVX2)
+        run: BASE64X_REQUIRE_SIMD_TIER=avx512vbmi go test -count=1 -v -run 'TestSIMD' .
 
       - name: Full Test Suite (-race, default Go 1.28)
         run: go test -race -count=1 ./...

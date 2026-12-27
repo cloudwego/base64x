@@ -30,6 +30,7 @@ import (
 // and exercises Encode and Decode across all critical vector/tail sizes so any
 // 1-byte out-of-bounds read or write immediately faults with SIGSEGV.
 func TestSIMDGuardPageMemorySafety(t *testing.T) {
+	requireSIMDTier(t)
 	pageSize := os.Getpagesize()
 	mem, err := syscall.Mmap(-1, 0, 2*pageSize, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
 	if err != nil {

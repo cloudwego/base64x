@@ -51,6 +51,8 @@ def run_mutations() -> None:
         ("corrupt VBMI LUT sentinel 0x80->0 (Z3 sat)", "simd", "l0[i] = 0x80\n\t\tl1[i] = 0x80", "l0[i] = 0\n\t\tl1[i] = 0", False, "AVX-512VBMI VPERMI2B decode+validate (Std) exact: got sat, expected unsat"),
         ("weaken encodeAVX512VBMI 4x guard 208->192 (Z3 sat)", "simd", "for si+208 <= n {", "for si+192 <= n {", False, "encodeAVX512VBMI 4x: source guard => physical load/store in-bounds & strict progress: got sat, expected unsat"),
         ("weaken decodeAVX512VBMI 4x out guard 208->192 (Z3 sat)", "simd", "for si+256 <= n && di+208 <= dn {", "for si+256 <= n && di+192 <= dn {", False, "decodeAVX512VBMI 4x: source guard => physical load/store in-bounds & strict progress: got sat, expected unsat"),
+        ("corrupt unescapeJSONChar case 'r'", "simd", "return '\\r', pos + 1", "return '!', pos + 1", False, "Go unescapeJSONChar changed"),
+        ("corrupt unescapeJSONChar ASCII bound", "simd", "if ok && v < 0x80 {", "if ok && v < 0x100 {", False, "Go unescapeJSONChar changed"),
         ("remove short-padding guard", "simd", "if pad+nb != 4 {", "if false {", False, "Missing strict short-padding guard"),
         ("reintroduce unsafe LoadUint8x64Part", "simd", "copy(tmp[:48], src[si:si+48])", "_, _ = archsimd.LoadUint8x64Part(src[si:])", False, "Unsafe LoadUint8x64Part found"),
         ("regress Raw EncodedLen in base64x.go", "base64x", "return n/3*4 + (n%3*8+5)/6", "return (n*8 + 5) / 6", False, "Raw EncodedLen overflow-safe formula missing"),
