@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build go1.27 && !go1.28 && goexperiment.simd && amd64 && !noasm && !appengine
-// +build go1.27,!go1.28,goexperiment.simd,amd64,!noasm,!appengine
+//go:build go1.28 && goexperiment.simdstable && amd64 && !noasm && !appengine
 
 package base64x
 
@@ -23,11 +22,10 @@ import (
 	"unsafe"
 )
 
-// Pure-Go SIMD backend using Go 1.27's simd/archsimd package.
-// Under GOEXPERIMENT=simd -tags=purego, this backend eliminates runtime executable
-// memory mapping (W^X safe) and drops the github.com/bytedance/sonic/loader dependency.
-// Under default GOEXPERIMENT=simd (without -tags=purego), base64x_subr_native_amd64.go
-// keeps _subr__b64decode/_subr__b64encode populated for Sonic JIT compatibility.
+// Pure-Go SIMD backend using Go 1.28's default-enabled simd/archsimd package.
+// Enabled by default on Go 1.28+ amd64 with ZERO GOEXPERIMENT flags, ZERO
+// runtime executable memory mapping (W^X safe), and ZERO dependency on
+// github.com/bytedance/sonic/loader.
 //
 // Runtime dispatch order on amd64:
 //   1. AVX-512VBMI (VPERMB / VPERMI2B, 4x unrolled: 192B->256B encode, 256B->192B decode)
@@ -227,9 +225,9 @@ func encodeAVX512VBMI(dst, src []byte, url, raw bool) {
 	shufIdx := archsimd.LoadUint8x64Array(&vbmiEncShuf)
 	lut := archsimd.LoadUint8x64Array(alpha)
 	mask0 := archsimd.BroadcastUint32x16(0x0FC0FC00)
-	mul0 := archsimd.BroadcastUint32x16(0x04000040).AsUint16x32()
+	shift0 := archsimd.BroadcastUint32x16(0x0006000A).ReshapeToUint16s()
 	mask1 := archsimd.BroadcastUint32x16(0x003F03F0)
-	mul1 := archsimd.BroadcastUint32x16(0x01000010).AsUint16x32()
+	mul1 := archsimd.BroadcastUint32x16(0x01000010).ReshapeToUint16s()
 
 	sp := unsafe.Pointer(&src[0])
 	dp := unsafe.Pointer(&dst[0])
@@ -241,26 +239,26 @@ func encodeAVX512VBMI(dst, src []byte, url, raw bool) {
 		in1 := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si+48)))
 		in2 := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si+96)))
 		in3 := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si+144)))
-		sh0 := in0.Permute(shufIdx)
-		sh1 := in1.Permute(shufIdx)
-		sh2 := in2.Permute(shufIdx)
-		sh3 := in3.Permute(shufIdx)
-		t0 := sh0.AsUint32x16().And(mask0).AsUint16x32().MulHigh(mul0).Or(sh0.AsUint32x16().And(mask1).AsUint16x32().Mul(mul1)).AsUint8x64()
-		t1 := sh1.AsUint32x16().And(mask0).AsUint16x32().MulHigh(mul0).Or(sh1.AsUint32x16().And(mask1).AsUint16x32().Mul(mul1)).AsUint8x64()
-		t2 := sh2.AsUint32x16().And(mask0).AsUint16x32().MulHigh(mul0).Or(sh2.AsUint32x16().And(mask1).AsUint16x32().Mul(mul1)).AsUint8x64()
-		t3 := sh3.AsUint32x16().And(mask0).AsUint16x32().MulHigh(mul0).Or(sh3.AsUint32x16().And(mask1).AsUint16x32().Mul(mul1)).AsUint8x64()
-		lut.Permute(t0).StoreArray((*[64]uint8)(unsafe.Add(dp, di)))
-		lut.Permute(t1).StoreArray((*[64]uint8)(unsafe.Add(dp, di+64)))
-		lut.Permute(t2).StoreArray((*[64]uint8)(unsafe.Add(dp, di+128)))
-		lut.Permute(t3).StoreArray((*[64]uint8)(unsafe.Add(dp, di+192)))
+		sh0 := in0.LookupMod(shufIdx)
+		sh1 := in1.LookupMod(shufIdx)
+		sh2 := in2.LookupMod(shufIdx)
+		sh3 := in3.LookupMod(shufIdx)
+		t0 := sh0.ReshapeToUint32s().And(mask0).ReshapeToUint16s().ShiftRight(shift0).Or(sh0.ReshapeToUint32s().And(mask1).ReshapeToUint16s().Mul(mul1)).ReshapeToUint8s()
+		t1 := sh1.ReshapeToUint32s().And(mask0).ReshapeToUint16s().ShiftRight(shift0).Or(sh1.ReshapeToUint32s().And(mask1).ReshapeToUint16s().Mul(mul1)).ReshapeToUint8s()
+		t2 := sh2.ReshapeToUint32s().And(mask0).ReshapeToUint16s().ShiftRight(shift0).Or(sh2.ReshapeToUint32s().And(mask1).ReshapeToUint16s().Mul(mul1)).ReshapeToUint8s()
+		t3 := sh3.ReshapeToUint32s().And(mask0).ReshapeToUint16s().ShiftRight(shift0).Or(sh3.ReshapeToUint32s().And(mask1).ReshapeToUint16s().Mul(mul1)).ReshapeToUint8s()
+		lut.LookupMod(t0).StoreArray((*[64]uint8)(unsafe.Add(dp, di)))
+		lut.LookupMod(t1).StoreArray((*[64]uint8)(unsafe.Add(dp, di+64)))
+		lut.LookupMod(t2).StoreArray((*[64]uint8)(unsafe.Add(dp, di+128)))
+		lut.LookupMod(t3).StoreArray((*[64]uint8)(unsafe.Add(dp, di+192)))
 		si += 192
 		di += 256
 	}
 	for si+64 <= n {
 		in := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si)))
-		sh := in.Permute(shufIdx)
-		t := sh.AsUint32x16().And(mask0).AsUint16x32().MulHigh(mul0).Or(sh.AsUint32x16().And(mask1).AsUint16x32().Mul(mul1)).AsUint8x64()
-		lut.Permute(t).StoreArray((*[64]uint8)(unsafe.Add(dp, di)))
+		sh := in.LookupMod(shufIdx)
+		t := sh.ReshapeToUint32s().And(mask0).ReshapeToUint16s().ShiftRight(shift0).Or(sh.ReshapeToUint32s().And(mask1).ReshapeToUint16s().Mul(mul1)).ReshapeToUint8s()
+		lut.LookupMod(t).StoreArray((*[64]uint8)(unsafe.Add(dp, di)))
 		si += 48
 		di += 64
 	}
@@ -270,9 +268,9 @@ func encodeAVX512VBMI(dst, src []byte, url, raw bool) {
 		var tmp [64]byte
 		copy(tmp[:48], src[si:si+48])
 		in := archsimd.LoadUint8x64Array(&tmp)
-		sh := in.Permute(shufIdx)
-		t := sh.AsUint32x16().And(mask0).AsUint16x32().MulHigh(mul0).Or(sh.AsUint32x16().And(mask1).AsUint16x32().Mul(mul1)).AsUint8x64()
-		lut.Permute(t).StoreArray((*[64]uint8)(unsafe.Add(dp, di)))
+		sh := in.LookupMod(shufIdx)
+		t := sh.ReshapeToUint32s().And(mask0).ReshapeToUint16s().ShiftRight(shift0).Or(sh.ReshapeToUint32s().And(mask1).ReshapeToUint16s().Mul(mul1)).ReshapeToUint8s()
+		lut.LookupMod(t).StoreArray((*[64]uint8)(unsafe.Add(dp, di)))
 		si += 48
 		di += 64
 	}
@@ -284,9 +282,9 @@ func encodeAVX512VBMI(dst, src []byte, url, raw bool) {
 		var tmp [64]byte
 		copy(tmp[:inBytes], src[si:si+inBytes])
 		in := archsimd.LoadUint8x64Array(&tmp)
-		sh := in.Permute(shufIdx)
-		t := sh.AsUint32x16().And(mask0).AsUint16x32().MulHigh(mul0).Or(sh.AsUint32x16().And(mask1).AsUint16x32().Mul(mul1)).AsUint8x64()
-		lut.Permute(t).StorePart(dst[di : di+outBytes])
+		sh := in.LookupMod(shufIdx)
+		t := sh.ReshapeToUint32s().And(mask0).ReshapeToUint16s().ShiftRight(shift0).Or(sh.ReshapeToUint32s().And(mask1).ReshapeToUint16s().Mul(mul1)).ReshapeToUint8s()
+		lut.LookupMod(t).StorePart(dst[di : di+outBytes])
 		si += inBytes
 		di += outBytes
 	}
@@ -307,10 +305,10 @@ func encodeAVX2(dst, src []byte, url, raw bool) {
 	}
 	shuf4 := archsimd.LoadInt8x32Array(&avx2EncShuf4)
 	lut := archsimd.LoadUint8x32Array(lutArr)
-	mask0 := archsimd.BroadcastUint32x8(0x0FC0FC00)
-	mul0 := archsimd.BroadcastUint32x8(0x04000040).AsUint16x16()
+	mask0Lo := archsimd.BroadcastUint32x8(0x0000FC00)
+	mask0Hi := archsimd.BroadcastUint32x8(0x0FC00000)
 	mask1 := archsimd.BroadcastUint32x8(0x003F03F0)
-	mul1 := archsimd.BroadcastUint32x8(0x01000010).AsUint16x16()
+	mul1 := archsimd.BroadcastUint32x8(0x01000010).ReshapeToUint16s()
 	c51 := archsimd.BroadcastUint8x32(51)
 	c26 := archsimd.BroadcastUint8x32(26)
 	c13 := archsimd.BroadcastUint8x32(13)
@@ -327,31 +325,36 @@ func encodeAVX2(dst, src []byte, url, raw bool) {
 		in1 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(sp, si+20)))
 		in2 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(sp, si+44)))
 		in3 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(sp, si+68)))
-		sh0 := in0.PermuteOrZeroGrouped(shuf4)
-		sh1 := in1.PermuteOrZeroGrouped(shuf4)
-		sh2 := in2.PermuteOrZeroGrouped(shuf4)
-		sh3 := in3.PermuteOrZeroGrouped(shuf4)
-		idx0 := sh0.AsUint32x8().And(mask0).AsUint16x16().MulHigh(mul0).Or(sh0.AsUint32x8().And(mask1).AsUint16x16().Mul(mul1)).AsUint8x32()
-		idx1 := sh1.AsUint32x8().And(mask0).AsUint16x16().MulHigh(mul0).Or(sh1.AsUint32x8().And(mask1).AsUint16x16().Mul(mul1)).AsUint8x32()
-		idx2 := sh2.AsUint32x8().And(mask0).AsUint16x16().MulHigh(mul0).Or(sh2.AsUint32x8().And(mask1).AsUint16x16().Mul(mul1)).AsUint8x32()
-		idx3 := sh3.AsUint32x8().And(mask0).AsUint16x16().MulHigh(mul0).Or(sh3.AsUint32x8().And(mask1).AsUint16x16().Mul(mul1)).AsUint8x32()
-		res0 := idx0.SubSaturated(c51).Add(idx0.Less(c26).ToInt8x32().AsUint8x32().And(c13))
-		res1 := idx1.SubSaturated(c51).Add(idx1.Less(c26).ToInt8x32().AsUint8x32().And(c13))
-		res2 := idx2.SubSaturated(c51).Add(idx2.Less(c26).ToInt8x32().AsUint8x32().And(c13))
-		res3 := idx3.SubSaturated(c51).Add(idx3.Less(c26).ToInt8x32().AsUint8x32().And(c13))
-		idx0.Add(lut.PermuteOrZeroGrouped(res0.AsInt8x32())).StoreArray((*[32]uint8)(unsafe.Add(dp, di)))
-		idx1.Add(lut.PermuteOrZeroGrouped(res1.AsInt8x32())).StoreArray((*[32]uint8)(unsafe.Add(dp, di+32)))
-		idx2.Add(lut.PermuteOrZeroGrouped(res2.AsInt8x32())).StoreArray((*[32]uint8)(unsafe.Add(dp, di+64)))
-		idx3.Add(lut.PermuteOrZeroGrouped(res3.AsInt8x32())).StoreArray((*[32]uint8)(unsafe.Add(dp, di+96)))
+		sh0 := in0.LookupModOrZeroGrouped(shuf4)
+		sh1 := in1.LookupModOrZeroGrouped(shuf4)
+		sh2 := in2.LookupModOrZeroGrouped(shuf4)
+		sh3 := in3.LookupModOrZeroGrouped(shuf4)
+		sh32_0 := sh0.ReshapeToUint32s()
+		idx0 := sh32_0.And(mask0Lo).ShiftAllRight(10).Or(sh32_0.And(mask0Hi).ShiftAllRight(6)).Or(sh32_0.And(mask1).ReshapeToUint16s().Mul(mul1).ReshapeToUint32s()).ReshapeToUint8s()
+		sh32_1 := sh1.ReshapeToUint32s()
+		idx1 := sh32_1.And(mask0Lo).ShiftAllRight(10).Or(sh32_1.And(mask0Hi).ShiftAllRight(6)).Or(sh32_1.And(mask1).ReshapeToUint16s().Mul(mul1).ReshapeToUint32s()).ReshapeToUint8s()
+		sh32_2 := sh2.ReshapeToUint32s()
+		idx2 := sh32_2.And(mask0Lo).ShiftAllRight(10).Or(sh32_2.And(mask0Hi).ShiftAllRight(6)).Or(sh32_2.And(mask1).ReshapeToUint16s().Mul(mul1).ReshapeToUint32s()).ReshapeToUint8s()
+		sh32_3 := sh3.ReshapeToUint32s()
+		idx3 := sh32_3.And(mask0Lo).ShiftAllRight(10).Or(sh32_3.And(mask0Hi).ShiftAllRight(6)).Or(sh32_3.And(mask1).ReshapeToUint16s().Mul(mul1).ReshapeToUint32s()).ReshapeToUint8s()
+		res0 := idx0.SubSaturated(c51).Add(idx0.Less(c26).ToInt8x32().ToBits().And(c13))
+		res1 := idx1.SubSaturated(c51).Add(idx1.Less(c26).ToInt8x32().ToBits().And(c13))
+		res2 := idx2.SubSaturated(c51).Add(idx2.Less(c26).ToInt8x32().ToBits().And(c13))
+		res3 := idx3.SubSaturated(c51).Add(idx3.Less(c26).ToInt8x32().ToBits().And(c13))
+		idx0.Add(lut.LookupModOrZeroGrouped(res0.BitsToInt8())).StoreArray((*[32]uint8)(unsafe.Add(dp, di)))
+		idx1.Add(lut.LookupModOrZeroGrouped(res1.BitsToInt8())).StoreArray((*[32]uint8)(unsafe.Add(dp, di+32)))
+		idx2.Add(lut.LookupModOrZeroGrouped(res2.BitsToInt8())).StoreArray((*[32]uint8)(unsafe.Add(dp, di+64)))
+		idx3.Add(lut.LookupModOrZeroGrouped(res3.BitsToInt8())).StoreArray((*[32]uint8)(unsafe.Add(dp, di+96)))
 		si += 96
 		di += 128
 	}
 	for si+28 <= n {
 		in := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(sp, si-4)))
-		sh := in.PermuteOrZeroGrouped(shuf4)
-		idx := sh.AsUint32x8().And(mask0).AsUint16x16().MulHigh(mul0).Or(sh.AsUint32x8().And(mask1).AsUint16x16().Mul(mul1)).AsUint8x32()
-		res := idx.SubSaturated(c51).Add(idx.Less(c26).ToInt8x32().AsUint8x32().And(c13))
-		idx.Add(lut.PermuteOrZeroGrouped(res.AsInt8x32())).StoreArray((*[32]uint8)(unsafe.Add(dp, di)))
+		sh := in.LookupModOrZeroGrouped(shuf4)
+		sh32_ := sh.ReshapeToUint32s()
+		idx := sh32_.And(mask0Lo).ShiftAllRight(10).Or(sh32_.And(mask0Hi).ShiftAllRight(6)).Or(sh32_.And(mask1).ReshapeToUint16s().Mul(mul1).ReshapeToUint32s()).ReshapeToUint8s()
+		res := idx.SubSaturated(c51).Add(idx.Less(c26).ToInt8x32().ToBits().And(c13))
+		idx.Add(lut.LookupModOrZeroGrouped(res.BitsToInt8())).StoreArray((*[32]uint8)(unsafe.Add(dp, di)))
 		si += 24
 		di += 32
 	}
@@ -404,8 +407,8 @@ func decodeAVX512VBMI(dst, src []byte, mode int) (int, error) {
 	lut0 := archsimd.LoadUint8x64Array(l0Arr)
 	lut1 := archsimd.LoadUint8x64Array(l1Arr)
 	packIdx := archsimd.LoadUint8x64Array(&vbmiDecPack)
-	madd1 := archsimd.BroadcastUint32x16(0x01400140).AsInt8x64()
-	madd2 := archsimd.BroadcastUint32x16(0x00011000).AsInt16x32()
+	madd1 := archsimd.BroadcastUint32x16(0x01400140).ReshapeToUint8s().BitsToInt8()
+	madd2 := archsimd.BroadcastUint32x16(0x00011000).ReshapeToUint16s().BitsToInt16()
 	zero := archsimd.BroadcastInt8x64(0)
 
 	sp := unsafe.Pointer(&src[0])
@@ -419,19 +422,19 @@ func decodeAVX512VBMI(dst, src []byte, mode int) (int, error) {
 			in1 := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si+64)))
 			in2 := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si+128)))
 			in3 := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si+192)))
-			v0 := lut0.ConcatPermute(lut1, in0)
-			v1 := lut0.ConcatPermute(lut1, in1)
-			v2 := lut0.ConcatPermute(lut1, in2)
-			v3 := lut0.ConcatPermute(lut1, in3)
+			v0 := lut0.ConcatLookupMod(lut1, in0)
+			v1 := lut0.ConcatLookupMod(lut1, in1)
+			v2 := lut0.ConcatLookupMod(lut1, in2)
+			v3 := lut0.ConcatLookupMod(lut1, in3)
 			err01 := v0.Or(in0).Or(v1.Or(in1))
 			err23 := v2.Or(in2).Or(v3.Or(in3))
-			if err01.Or(err23).AsInt8x64().Less(zero).ToBits() != 0 {
+			if err01.Or(err23).BitsToInt8().Less(zero).Any() {
 				break
 			}
-			p0 := v0.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x64().Permute(packIdx)
-			p1 := v1.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x64().Permute(packIdx)
-			p2 := v2.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x64().Permute(packIdx)
-			p3 := v3.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x64().Permute(packIdx)
+			p0 := v0.DotProductPairsSaturated(madd1).DotProductPairs(madd2).ToBits().ReshapeToUint8s().LookupMod(packIdx)
+			p1 := v1.DotProductPairsSaturated(madd1).DotProductPairs(madd2).ToBits().ReshapeToUint8s().LookupMod(packIdx)
+			p2 := v2.DotProductPairsSaturated(madd1).DotProductPairs(madd2).ToBits().ReshapeToUint8s().LookupMod(packIdx)
+			p3 := v3.DotProductPairsSaturated(madd1).DotProductPairs(madd2).ToBits().ReshapeToUint8s().LookupMod(packIdx)
 			p0.StoreArray((*[64]uint8)(unsafe.Add(dp, di)))
 			p1.StoreArray((*[64]uint8)(unsafe.Add(dp, di+48)))
 			p2.StoreArray((*[64]uint8)(unsafe.Add(dp, di+96)))
@@ -443,12 +446,12 @@ func decodeAVX512VBMI(dst, src []byte, mode int) (int, error) {
 		hitSpecial := false
 		for si+64 <= n && di+64 <= dn {
 			in := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si)))
-			v := lut0.ConcatPermute(lut1, in)
-			if v.Or(in).AsInt8x64().Less(zero).ToBits() != 0 {
+			v := lut0.ConcatLookupMod(lut1, in)
+			if v.Or(in).BitsToInt8().Less(zero).Any() {
 				hitSpecial = true
 				break
 			}
-			p := v.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x64().Permute(packIdx)
+			p := v.DotProductPairsSaturated(madd1).DotProductPairs(madd2).ToBits().ReshapeToUint8s().LookupMod(packIdx)
 			p.StoreArray((*[64]uint8)(unsafe.Add(dp, di)))
 			si += 64
 			di += 48
@@ -471,9 +474,9 @@ func decodeAVX512VBMI(dst, src []byte, mode int) (int, error) {
 	// Masked 64B->48B chunk when 48 <= dn-di < 64.
 	if si+64 <= n && di+48 <= dn {
 		in := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si)))
-		v := lut0.ConcatPermute(lut1, in)
-		if v.Or(in).AsInt8x64().Less(zero).ToBits() == 0 {
-			p := v.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x64().Permute(packIdx)
+		v := lut0.ConcatLookupMod(lut1, in)
+		if v.Or(in).BitsToInt8().Less(zero).None() {
+			p := v.DotProductPairsSaturated(madd1).DotProductPairs(madd2).ToBits().ReshapeToUint8s().LookupMod(packIdx)
 			p.StorePart(dst[di : di+48])
 			si += 64
 			di += 48
@@ -494,10 +497,10 @@ func decodeAVX512VBMI(dst, src []byte, mode int) (int, error) {
 				var tmp [64]byte
 				copy(tmp[:inBytes], src[si:si+inBytes])
 				in := archsimd.LoadUint8x64Array(&tmp)
-				v := lut0.ConcatPermute(lut1, in)
+				v := lut0.ConcatLookupMod(lut1, in)
 				m := archsimd.Mask8x64FromBits((uint64(1) << uint(inBytes)) - 1)
-				if v.Or(in).AsInt8x64().Less(zero).And(m).ToBits() == 0 {
-					p := v.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x64().Permute(packIdx)
+				if v.Or(in).BitsToInt8().Less(zero).And(m).None() {
+					p := v.DotProductPairsSaturated(madd1).DotProductPairs(madd2).ToBits().ReshapeToUint8s().LookupMod(packIdx)
 					p.StorePart(dst[di : di+outBytes])
 					si += inBytes
 					di += outBytes
@@ -532,8 +535,8 @@ func decodeAVX2(dst, src []byte, mode int) (int, error) {
 	delta := archsimd.BroadcastUint8x32(deltaVal)
 	c0f := archsimd.BroadcastUint8x32(0x0f)
 	zero := archsimd.BroadcastUint8x32(0)
-	madd1 := archsimd.BroadcastUint32x8(0x01400140).AsInt8x32()
-	madd2 := archsimd.BroadcastUint32x8(0x00011000).AsInt16x16()
+	madd1 := archsimd.BroadcastUint32x8(0x01400140).ReshapeToUint8s().BitsToInt8()
+	madd2 := archsimd.BroadcastUint32x8(0x00011000).ReshapeToUint16s().BitsToInt16()
 
 	sp := unsafe.Pointer(&src[0])
 	dp := unsafe.Pointer(&dst[0])
@@ -547,32 +550,32 @@ func decodeAVX2(dst, src []byte, mode int) (int, error) {
 			v2 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(sp, si+64)))
 			v3 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(sp, si+96)))
 
-			vl0 := v0.And(c0f).AsInt8x32()
-			vh0 := v0.AsUint32x8().ShiftAllRight(4).AsUint8x32().And(c0f).AsInt8x32()
-			vl1 := v1.And(c0f).AsInt8x32()
-			vh1 := v1.AsUint32x8().ShiftAllRight(4).AsUint8x32().And(c0f).AsInt8x32()
-			vl2 := v2.And(c0f).AsInt8x32()
-			vh2 := v2.AsUint32x8().ShiftAllRight(4).AsUint8x32().And(c0f).AsInt8x32()
-			vl3 := v3.And(c0f).AsInt8x32()
-			vh3 := v3.AsUint32x8().ShiftAllRight(4).AsUint8x32().And(c0f).AsInt8x32()
+			vl0 := v0.And(c0f).BitsToInt8()
+			vh0 := v0.ReshapeToUint32s().ShiftAllRight(4).ReshapeToUint8s().And(c0f).BitsToInt8()
+			vl1 := v1.And(c0f).BitsToInt8()
+			vh1 := v1.ReshapeToUint32s().ShiftAllRight(4).ReshapeToUint8s().And(c0f).BitsToInt8()
+			vl2 := v2.And(c0f).BitsToInt8()
+			vh2 := v2.ReshapeToUint32s().ShiftAllRight(4).ReshapeToUint8s().And(c0f).BitsToInt8()
+			vl3 := v3.And(c0f).BitsToInt8()
+			vh3 := v3.ReshapeToUint32s().ShiftAllRight(4).ReshapeToUint8s().And(c0f).BitsToInt8()
 
-			e01 := invMt.PermuteOrZeroGrouped(vl0).And(bt.PermuteOrZeroGrouped(vh0)).
-				Or(invMt.PermuteOrZeroGrouped(vl1).And(bt.PermuteOrZeroGrouped(vh1)))
-			e23 := invMt.PermuteOrZeroGrouped(vl2).And(bt.PermuteOrZeroGrouped(vh2)).
-				Or(invMt.PermuteOrZeroGrouped(vl3).And(bt.PermuteOrZeroGrouped(vh3)))
-			if e01.Or(e23).NotEqual(zero).ToBits() != 0 {
+			e01 := invMt.LookupModOrZeroGrouped(vl0).And(bt.LookupModOrZeroGrouped(vh0)).
+				Or(invMt.LookupModOrZeroGrouped(vl1).And(bt.LookupModOrZeroGrouped(vh1)))
+			e23 := invMt.LookupModOrZeroGrouped(vl2).And(bt.LookupModOrZeroGrouped(vh2)).
+				Or(invMt.LookupModOrZeroGrouped(vl3).And(bt.LookupModOrZeroGrouped(vh3)))
+			if e01.Or(e23).NotEqual(zero).Any() {
 				break
 			}
 
-			s0 := v0.Add(st.PermuteOrZeroGrouped(vh0)).Add(v0.Equal(et).ToInt8x32().AsUint8x32().And(delta))
-			s1 := v1.Add(st.PermuteOrZeroGrouped(vh1)).Add(v1.Equal(et).ToInt8x32().AsUint8x32().And(delta))
-			s2 := v2.Add(st.PermuteOrZeroGrouped(vh2)).Add(v2.Equal(et).ToInt8x32().AsUint8x32().And(delta))
-			s3 := v3.Add(st.PermuteOrZeroGrouped(vh3)).Add(v3.Equal(et).ToInt8x32().AsUint8x32().And(delta))
+			s0 := v0.Add(st.LookupModOrZeroGrouped(vh0)).Add(v0.Equal(et).ToInt8x32().ToBits().And(delta))
+			s1 := v1.Add(st.LookupModOrZeroGrouped(vh1)).Add(v1.Equal(et).ToInt8x32().ToBits().And(delta))
+			s2 := v2.Add(st.LookupModOrZeroGrouped(vh2)).Add(v2.Equal(et).ToInt8x32().ToBits().And(delta))
+			s3 := v3.Add(st.LookupModOrZeroGrouped(vh3)).Add(v3.Equal(et).ToInt8x32().ToBits().And(delta))
 
-			r0 := s0.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x32().PermuteOrZeroGrouped(pt).AsUint32x8().Permute(perm).AsUint8x32()
-			r1 := s1.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x32().PermuteOrZeroGrouped(pt).AsUint32x8().Permute(perm).AsUint8x32()
-			r2 := s2.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x32().PermuteOrZeroGrouped(pt).AsUint32x8().Permute(perm).AsUint8x32()
-			r3 := s3.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x32().PermuteOrZeroGrouped(pt).AsUint32x8().Permute(perm).AsUint8x32()
+			r0 := s0.DotProductPairsSaturated(madd1).DotProductPairs(madd2).ToBits().ReshapeToUint8s().LookupModOrZeroGrouped(pt).ReshapeToUint32s().LookupMod(perm).ReshapeToUint8s()
+			r1 := s1.DotProductPairsSaturated(madd1).DotProductPairs(madd2).ToBits().ReshapeToUint8s().LookupModOrZeroGrouped(pt).ReshapeToUint32s().LookupMod(perm).ReshapeToUint8s()
+			r2 := s2.DotProductPairsSaturated(madd1).DotProductPairs(madd2).ToBits().ReshapeToUint8s().LookupModOrZeroGrouped(pt).ReshapeToUint32s().LookupMod(perm).ReshapeToUint8s()
+			r3 := s3.DotProductPairsSaturated(madd1).DotProductPairs(madd2).ToBits().ReshapeToUint8s().LookupModOrZeroGrouped(pt).ReshapeToUint32s().LookupMod(perm).ReshapeToUint8s()
 
 			r0.StoreArray((*[32]uint8)(unsafe.Add(dp, di)))
 			r1.StoreArray((*[32]uint8)(unsafe.Add(dp, di+24)))
@@ -584,14 +587,14 @@ func decodeAVX2(dst, src []byte, mode int) (int, error) {
 		hitSpecial := false
 		for si+32 <= n && di+32 <= dn {
 			v0 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(sp, si)))
-			vl := v0.And(c0f).AsInt8x32()
-			vh := v0.AsUint32x8().ShiftAllRight(4).AsUint8x32().And(c0f).AsInt8x32()
-			if invMt.PermuteOrZeroGrouped(vl).And(bt.PermuteOrZeroGrouped(vh)).NotEqual(zero).ToBits() != 0 {
+			vl := v0.And(c0f).BitsToInt8()
+			vh := v0.ReshapeToUint32s().ShiftAllRight(4).ReshapeToUint8s().And(c0f).BitsToInt8()
+			if invMt.LookupModOrZeroGrouped(vl).And(bt.LookupModOrZeroGrouped(vh)).NotEqual(zero).Any() {
 				hitSpecial = true
 				break
 			}
-			s := v0.Add(st.PermuteOrZeroGrouped(vh)).Add(v0.Equal(et).ToInt8x32().AsUint8x32().And(delta))
-			r := s.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x32().PermuteOrZeroGrouped(pt).AsUint32x8().Permute(perm).AsUint8x32()
+			s := v0.Add(st.LookupModOrZeroGrouped(vh)).Add(v0.Equal(et).ToInt8x32().ToBits().And(delta))
+			r := s.DotProductPairsSaturated(madd1).DotProductPairs(madd2).ToBits().ReshapeToUint8s().LookupModOrZeroGrouped(pt).ReshapeToUint32s().LookupMod(perm).ReshapeToUint8s()
 			r.StoreArray((*[32]uint8)(unsafe.Add(dp, di)))
 			si += 32
 			di += 24

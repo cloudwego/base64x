@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Targeted mutation test suite for verification/prove_go127_simd.py.
+"""Targeted mutation test suite for verification/prove_simd.py.
 
-Confirms that corrupting real tables, permutes, bitmasks, multipliers, deltas,
-or safety guards in base64x_simd_amd64.go / base64x.go causes the SPECIFIC
-expected verification obligation to fail (not an unrelated error/timeout).
+Confirms that corrupting real tables, permutes, bitmasks, shifts, multipliers,
+deltas, or safety guards in base64x_simd_amd64.go / base64x.go causes the
+SPECIFIC expected verification obligation to fail (not an unrelated error/timeout).
 """
 
 import contextlib
@@ -25,7 +25,7 @@ import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import prove_go127_simd as proof  # noqa: E402
+import prove_simd as proof  # noqa: E402
 
 
 def run_mutations() -> None:
@@ -41,7 +41,8 @@ def run_mutations() -> None:
     mutations = [
         ("corrupt avx2DecPack both lanes", "simd", "2, 1, 0, 6, 5, 4,", "0, 1, 2, 6, 5, 4,", True, "AVX2 full 32B decode pack+perm mismatch"),
         ("corrupt avx2DecPerm", "simd", "0, 1, 2, 4, 5, 6, 3, 7", "0, 1, 2, 3, 4, 5, 6, 7", False, "AVX2 full 32B decode pack+perm mismatch"),
-        ("corrupt encode mask0 (Z3 sat)", "simd", "0x0FC0FC00", "0x00000000", True, "MulHigh/Mul unpack exact (all 2^24): got sat, expected unsat"),
+        ("corrupt AVX-512 shift0 (Z3 sat)", "simd", "0x0006000A", "0x00060009", False, "AVX-512VBMI ShiftRight(VPSRLVW)+Mul unpack exact (all 2^24): got sat, expected unsat"),
+        ("corrupt AVX2 mask0Lo (Z3 sat)", "simd", "0x0000FC00", "0x0000F800", False, "AVX2 (mask0Lo>>10 | mask0Hi>>6 | Mul) unpack exact (all 2^24): got sat, expected unsat"),
         ("corrupt decode madd1 low16 (Z3 sat)", "simd", "0x01400140", "0x01400141", True, "4x6->3B bit-packing exact (all 4 madd1 bytes): got sat, expected unsat"),
         ("corrupt decode madd1 high16 (Z3 sat)", "simd", "0x01400140", "0x01410140", True, "4x6->3B bit-packing exact (all 4 madd1 bytes): got sat, expected unsat"),
         ("corrupt AVX2 encode LUT (Z3 sat)", "simd", "71, 252, 252, 252,", "72, 252, 252, 252,", True, "AVX2 Encode LUT (Std) exact for all 64 symbols: got sat, expected unsat"),

@@ -22,7 +22,7 @@ jobs:
         run: pip install -r verification/requirements.txt
 
       - name: Run Z3 SMT & FSM Verification
-        run: python3 verification/prove_go127_simd.py
+        run: python3 verification/prove_simd.py
 
       - name: Run Proof Mutation Tests
         run: python3 verification/test_mutations.py

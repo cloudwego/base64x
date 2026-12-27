@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build ((go1.28 && goexperiment.simdstable) || (go1.27 && !go1.28 && goexperiment.simd)) && linux && amd64 && !noasm && !appengine
+//go:build go1.28 && goexperiment.simdstable && linux && amd64 && !noasm && !appengine
 
 package base64x
 
