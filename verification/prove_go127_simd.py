@@ -624,6 +624,45 @@ def verify_source(src: str, sha: str = "", commit: str = "", base64x_src: str | 
                 require(1 <= need <= 3, f"{mode}: invalid emit need={need}")
         print(f"  [OK] decodeBlockScalar FSM ({mode}): 0 violations, strict per-step progress across {len(visited)} states")
 
+    print("\n=== 7. Go 1.28 Default simd/archsimd (base64x_simd_go128_amd64.go) Verification ===")
+    go128_path = default_source_path().parent / "base64x_simd_go128_amd64.go"
+    if go128_path.exists():
+        src128 = go128_path.read_text(encoding="utf-8")
+        require("LoadUint8x64Part" not in src128, "Go 1.28 file contains unsafe LoadUint8x64Part")
+        require("if pad+nb != 4 {" in src128, "Go 1.28 file missing short-padding guard")
+        require("if avail > need {" in src128, "Go 1.28 file missing wide-store clamp")
+        sh128 = extract_hex_const(src128, r"shift0\s*:=\s*archsimd\.BroadcastUint32x16\((0x[0-9a-fA-F]+)\)", "go128_shift0")
+        m0lo = extract_hex_const(src128, r"mask0Lo\s*:=\s*archsimd\.BroadcastUint32x8\((0x[0-9a-fA-F]+)\)", "go128_mask0Lo")
+        m0hi = extract_hex_const(src128, r"mask0Hi\s*:=\s*archsimd\.BroadcastUint32x8\((0x[0-9a-fA-F]+)\)", "go128_mask0Hi")
+
+        # Prove Go 1.28 AVX-512VBMI ShiftRight(shift0) + Mul(mul1) exact for all 2^24 triples
+        s0_lo = sh128 & 0xFFFF
+        s0_hi = (sh128 >> 16) & 0xFFFF
+        t0_128 = z.Concat(
+            z.LShR(z.Extract(31, 16, t0), z.BitVecVal(s0_hi, 16)),
+            z.LShR(z.Extract(15, 0, t0), z.BitVecVal(s0_lo, 16)),
+        )
+        res_vbmi128 = t0_128 | t3
+        s = z.Solver()
+        s.add(z.Or(
+            z.Extract(7, 0, res_vbmi128) != e0,
+            z.Extract(15, 8, res_vbmi128) != e1,
+            z.Extract(23, 16, res_vbmi128) != e2,
+            z.Extract(31, 24, res_vbmi128) != e3,
+        ))
+        check_expect("Go 1.28 AVX-512VBMI ShiftRight(VPSRLVW)+Mul unpack exact (all 2^24)", s, z.unsat)
+
+        # Prove Go 1.28 AVX2 (mask0Lo>>10 | mask0Hi>>6 | Mul(mul1)) exact for all 2^24 triples
+        res_avx2_128 = z.LShR(sh & z.BitVecVal(m0lo, 32), 10) | z.LShR(sh & z.BitVecVal(m0hi, 32), 6) | t3
+        s = z.Solver()
+        s.add(z.Or(
+            z.Extract(7, 0, res_avx2_128) != e0,
+            z.Extract(15, 8, res_avx2_128) != e1,
+            z.Extract(23, 16, res_avx2_128) != e2,
+            z.Extract(31, 24, res_avx2_128) != e3,
+        ))
+        check_expect("Go 1.28 AVX2 (mask0Lo>>10 | mask0Hi>>6 | Mul) unpack exact (all 2^24)", s, z.unsat)
+
     print("\nAll modeled verification obligations passed.")
     print("Note: Compiler lowering & runtime memory safety are independently verified by guard-page & -race tests.")
 

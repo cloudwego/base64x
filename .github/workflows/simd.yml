@@ -1,4 +1,4 @@
-name: Go 1.27 SIMD
+name: Go 1.27 / 1.28 SIMD
 
 on: [ push, pull_request ]
 
@@ -6,7 +6,39 @@ permissions:
   contents: read
 
 jobs:
-  simd:
+  go128-default-simd:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Go 1.28rc1
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.28rc1"
+
+      - name: Show Go version & CPU flags
+        run: |
+          go version
+          grep -m1 flags /proc/cpuinfo || true
+
+      - name: Verify default Go 1.28 SIMD has ZERO sonic/loader dependency (no GOEXPERIMENT needed)
+        run: |
+          deps=$(go list -f '{{join .Deps "\n"}}' .)
+          echo "$deps" | grep -q "sonic/loader" && { echo "ERROR: sonic/loader should not be imported on Go 1.28 default build"; exit 1; } || true
+
+      - name: Unit & Guard-Page Tests (default Go 1.28)
+        run: go test -count=1 -v -run 'TestSIMD' .
+
+      - name: Full Test Suite (-race, default Go 1.28)
+        run: go test -race -count=1 ./...
+
+      - name: Fallback & Vet Checks
+        run: |
+          go test -tags=noasm -count=1 .
+          go test -tags=appengine -count=1 .
+          go vet -unsafeptr=false .
+
+  go127-simd:
     runs-on: ubuntu-24.04
     env:
       GOEXPERIMENT: simd

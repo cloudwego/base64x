@@ -60,7 +60,7 @@ for arc in "${CPU_ARCS[@]}"; do
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
 txt = p.read_text()
-hdr = "//go:build (!go1.27 || !goexperiment.simd || !purego) && amd64 && !noasm && !appengine\n// +build !go1.27 !goexperiment.simd !purego\n// +build amd64,!noasm,!appengine\n\n"
+hdr = "//go:build (!go1.28 || !goexperiment.simdstable) && (!go1.27 || !goexperiment.simd || !purego) && amd64 && !noasm && !appengine\n\n"
 lines = txt.splitlines(keepends=True)
 while lines and (lines[0].startswith("//go:build") or lines[0].startswith("// +build") or lines[0].strip() == ""):
     lines.pop(0)
