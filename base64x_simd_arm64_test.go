@@ -26,6 +26,10 @@ import (
 	"testing"
 )
 
+func missingPaddingDecodeError() base64.CorruptInputError {
+	return base64.CorruptInputError(6)
+}
+
 func TestSIMDNEONAllTiersAndEncodings(t *testing.T) {
 	origNEON := hasNEON
 	defer func() { hasNEON = origNEON }()
