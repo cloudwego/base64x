@@ -37,7 +37,7 @@ jobs:
             command: go test -tags appengine .
           - name: macos arm64
             go: 1.20.x
-            os: macos-14
+            os: macos-15
             command: go test .
           - name: ubuntu arm64
             go: 1.20.x
