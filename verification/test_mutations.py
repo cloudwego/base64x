@@ -31,10 +31,11 @@ import prove_simd as proof  # noqa: E402
 def run_mutations() -> None:
     src, sha, commit = proof.load_go_source()
     base64x_src = (proof.default_source_path().parent / "base64x.go").read_text(encoding="utf-8")
+    arm64_src = (proof.default_source_path().parent / "base64x_simd_arm64.go").read_text(encoding="utf-8")
 
     # Baseline must pass.
     with contextlib.redirect_stdout(io.StringIO()):
-        proof.verify_source(src, sha=sha, commit=commit, base64x_src=base64x_src)
+        proof.verify_source(src, sha=sha, commit=commit, base64x_src=base64x_src, arm64_src=arm64_src)
     print("[OK] Baseline proof passes.")
 
     # (name, target_file, old, new, replace_all, expected_error_substring)
@@ -56,14 +57,20 @@ def run_mutations() -> None:
         ("remove short-padding guard", "simd", "if pad+nb != 4 {", "if false {", False, "Missing strict short-padding guard"),
         ("reintroduce unsafe LoadUint8x64Part", "simd", "copy(tmp[:48], src[si:si+48])", "_, _ = archsimd.LoadUint8x64Part(src[si:])", False, "Unsafe LoadUint8x64Part found"),
         ("regress Raw EncodedLen in base64x.go", "base64x", "return n/3*4 + (n%3*8+5)/6", "return (n*8 + 5) / 6", False, "Raw EncodedLen overflow-safe formula missing"),
+        ("corrupt ARM64 NEON pMask0 (Z3 sat)", "arm64", "0x0000003F", "0x0000001F", False, "ARM64 NEON 4x6->3B shift+OR bit-packing exact: got sat, expected unsat"),
+        ("weaken ARM64 encodeNEON 4x guard 52->48 (Z3 sat)", "arm64", "for si+52 <= n {", "for si+48 <= n {", False, "encodeNEON 4x: source guard => physical 16B load/store in-bounds: got sat, expected unsat"),
     ]
 
     for name, target, old, new, replace_all, expected_substr in mutations:
-        cur_simd, cur_b64 = src, base64x_src
+        cur_simd, cur_b64, cur_arm64 = src, base64x_src, arm64_src
         if target == "simd":
             if old not in cur_simd:
                 raise RuntimeError(f"Mutation target not found for {name}: {old!r}")
             cur_simd = cur_simd.replace(old, new) if replace_all else cur_simd.replace(old, new, 1)
+        elif target == "arm64":
+            if old not in cur_arm64:
+                raise RuntimeError(f"Mutation target not found for {name}: {old!r}")
+            cur_arm64 = cur_arm64.replace(old, new) if replace_all else cur_arm64.replace(old, new, 1)
         else:
             if old not in cur_b64:
                 raise RuntimeError(f"Mutation target not found for {name}: {old!r}")
@@ -71,7 +78,7 @@ def run_mutations() -> None:
 
         try:
             with contextlib.redirect_stdout(io.StringIO()):
-                proof.verify_source(cur_simd, sha="mutated", commit="mutated", base64x_src=cur_b64)
+                proof.verify_source(cur_simd, sha="mutated", commit="mutated", base64x_src=cur_b64, arm64_src=cur_arm64)
         except RuntimeError as exc:
             if expected_substr not in str(exc):
                 raise RuntimeError(f"Mutation {name!r} failed with unexpected error: {exc!r} (expected {expected_substr!r})") from exc

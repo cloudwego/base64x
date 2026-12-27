@@ -37,3 +37,32 @@ jobs:
           go test -tags=noasm -count=1 .
           go test -tags=appengine -count=1 .
           go vet -unsafeptr=false .
+
+  go128-simd-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Go 1.28rc1
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.28.0-rc.1"
+
+      - name: Verify default Go 1.28 ARM64 NEON build has ZERO sonic/loader dependency
+        run: |
+          go version
+          go list -f 'GoFiles={{.GoFiles}}' .
+          deps=$(go list -f '{{join .Deps "\n"}}' .)
+          echo "$deps" | grep -q "sonic/loader" && { echo "ERROR: sonic/loader should not be imported on Go 1.28 arm64"; exit 1; } || true
+
+      - name: Unit & Guard-Page Tests (ARM64 NEON)
+        run: go test -count=1 -v -run 'TestSIMDNEON' .
+
+      - name: Full Test Suite (-race, ARM64 NEON)
+        run: go test -race -count=1 ./...
+
+      - name: Fallback & Vet Checks
+        run: |
+          go test -tags=noasm -count=1 .
+          go test -tags=appengine -count=1 .
+          go vet -unsafeptr=false .
