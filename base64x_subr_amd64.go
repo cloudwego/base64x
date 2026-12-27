@@ -17,7 +17,9 @@
 
 package base64x
 
-// HACK: maintain these only to prevent breakchange, because sonic-go linkname these
+// HACK: maintain these only to prevent breakchange, because sonic-go linkname these.
+// On Go 1.28+ amd64, base64x defaults to the pure-Go simd/archsimd backend without
+// importing sonic/loader, so these remain zero (matching sonic-go's !go1.28 JIT gate).
 var (
 	_subr__b64decode uintptr
 	_subr__b64encode uintptr

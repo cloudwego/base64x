@@ -1,14 +1,15 @@
 # Formal Verification for Go 1.28 `simd/archsimd` Backend
 
 This directory contains Z3 SMT and exhaustive state-machine verification scripts
-for `base64x_simd_amd64.go` (Go 1.28+ default-enabled `simd/archsimd`) and
-`base64x.go`, run automatically in GitHub Actions
-(`.github/workflows/formal-verification.yml`).
+for `base64x_simd_amd64.go`, `base64x_simd_arm64.go`, `base64x_simd_common.go`
+(Go 1.28+ default-enabled `simd/archsimd`), and `base64x.go`, run automatically
+in GitHub Actions (`.github/workflows/formal-verification.yml`).
 
 ## Scope & Guarantees
 
-`prove_simd.py` reads `base64x_simd_amd64.go` and `base64x.go` directly from the
-current checkout (logging SHA-256 and Z3 version) and verifies:
+`prove_simd.py` reads `base64x_simd_amd64.go`, `base64x_simd_arm64.go`,
+`base64x_simd_common.go`, and `base64x.go` directly from the current checkout
+(logging SHA-256 and Z3 version) and verifies:
 
 1. **Source-extracted tables, masks, multipliers & guards**: extracts alphabets,
    AVX2/AVX-512VBMI shuffle/permute tables (`avx2EncShuf4`, `avx2DecPack`,
@@ -33,7 +34,7 @@ current checkout (logging SHA-256 and Z3 version) and verifies:
    `\uXXXX`, truncated/invalid/non-ASCII escapes) and `decodeBlockScalar`
    padding rejection (`pad+nb != 4`) and emit bounds.
 5. **Anti-vacuity & targeted mutation tests (`test_mutations.py`)**:
-   verifies lemma preconditions are satisfiable and confirms that 22 specific
+   verifies lemma preconditions are satisfiable and confirms that 24 specific
    source mutations each trigger their expected verification failure (requiring
    exact `got sat, expected unsat` for Z3 counterexamples).
 
@@ -42,8 +43,9 @@ current checkout (logging SHA-256 and Z3 version) and verifies:
 These scripts verify the modeled Go algorithms, extracted constants, and bounds;
 they do not formally prove Go compiler lowering or end-to-end machine-code
 equivalence. Compiler lowering and runtime memory safety are covered by dynamic
-regression tests (`base64x_guardpage_linux_amd64_test.go` with `PROT_NONE` guard
-pages, sentinel/in-place tests, and `go test -race`) in `.github/workflows/simd.yml`.
+regression tests (`base64x_guardpage_linux_amd64_test.go` and
+`base64x_guardpage_linux_arm64_test.go` with `PROT_NONE` guard pages,
+sentinel/in-place tests, and `go test -race`) in `.github/workflows/simd.yml`.
 
 ## Local Execution
 

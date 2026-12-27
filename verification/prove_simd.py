@@ -739,29 +739,38 @@ def verify_source(src: str, sha: str = "", commit: str = "", base64x_src: str | 
     require(m_n_std_et is not None and m_n_url_et is not None, "Could not extract NEON etVal/deltaVal")
     require(int(m_n_std_et.group(1), 16) == std_et and int(m_n_std_et.group(2), 16) == std_delta, "NEON Std etVal/deltaVal diverged")
     require(int(m_n_url_et.group(1), 16) == url_et and int(m_n_url_et.group(2), 16) == url_delta, "NEON URL etVal/deltaVal diverged")
-    m_nsh = re.search(
+    m_nsh_all = re.findall(
         r"And\(pMask0\)\.ShiftAllLeft\((\d+)\)\.Or\(.*?And\(pMask1\)\.ShiftAllLeft\((\d+)\)\)\.Or\(.*?And\(pMask2\)\.ShiftAllRight\((\d+)\)\)\.Or\(.*?ShiftAllRight\((\d+)\)",
         arm64_src,
     )
-    require(m_nsh is not None, "Could not extract NEON shift+OR pack immediates")
-    sh_l0, sh_l1, sh_r2, sh_r3 = (int(m_nsh.group(k)) for k in (1, 2, 3, 4))
-    s32_in = z.Concat(v3, v2, v1, v0)
-    dw_neon = (
-        ((s32_in & z.BitVecVal(pm0, 32)) << sh_l0)
-        | ((s32_in & z.BitVecVal(pm1, 32)) << sh_l1)
-        | z.LShR(s32_in & z.BitVecVal(pm2, 32), sh_r2)
-        | z.LShR(s32_in, sh_r3)
-    )
-    s = z.Solver()
-    s.add(
-        *pre_v,
-        z.Or(
-            z.Extract(23, 16, dw_neon) != ref0,
-            z.Extract(15, 8, dw_neon) != ref1,
-            z.Extract(7, 0, dw_neon) != ref2,
-        ),
-    )
-    check_expect("ARM64 NEON 4x6->3B shift+OR bit-packing exact", s, z.unsat)
+    require(len(m_nsh_all) == 6, f"Expected 6 NEON shift+OR pack expressions (4x + 1x + tail), found {len(m_nsh_all)}")
+    for occ_idx, tup in enumerate(m_nsh_all):
+        sh_l0, sh_l1, sh_r2, sh_r3 = (int(x) for x in tup)
+        s32_in = z.Concat(v3, v2, v1, v0)
+        dw_neon = (
+            ((s32_in & z.BitVecVal(pm0, 32)) << sh_l0)
+            | ((s32_in & z.BitVecVal(pm1, 32)) << sh_l1)
+            | z.LShR(s32_in & z.BitVecVal(pm2, 32), sh_r2)
+            | z.LShR(s32_in, sh_r3)
+        )
+        s = z.Solver()
+        s.add(
+            *pre_v,
+            z.Or(
+                z.Extract(23, 16, dw_neon) != ref0,
+                z.Extract(15, 8, dw_neon) != ref1,
+                z.Extract(7, 0, dw_neon) != ref2,
+            ),
+        )
+        check_expect(f"ARM64 NEON 4x6->3B shift+OR bit-packing exact (site #{occ_idx + 1}/6)", s, z.unsat)
+
+    # Extract NEON encode thresholds c51/c26/c13
+    m_nc51 = re.search(r"c51\s*:=\s*archsimd\.BroadcastUint8x16\((\d+)\)", arm64_src)
+    m_nc26 = re.search(r"c26\s*:=\s*archsimd\.BroadcastUint8x16\((\d+)\)", arm64_src)
+    m_nc13 = re.search(r"c13\s*:=\s*archsimd\.BroadcastUint8x16\((\d+)\)", arm64_src)
+    require(m_nc51 is not None and m_nc26 is not None and m_nc13 is not None, "Could not extract NEON c51/c26/c13")
+    require((int(m_nc51.group(1)), int(m_nc26.group(1)), int(m_nc13.group(1))) == (c51_val, c26_val, c13_val),
+            "NEON encode thresholds c51/c26/c13 diverged from verified AVX2 values")
 
     # Verify NEON 4x loop source guards cover physical 16B loads/stores
     m_ne4 = re.search(r"func encodeNEON.*?for\s+si\+(\d+)\s*<=\s*n", arm64_src, re.S)
@@ -779,11 +788,29 @@ def verify_source(src: str, sha: str = "", commit: str = "", base64x_src: str | 
           z.Or(si_d + 48 + 16 > ni, di_d + 36 + 16 > dn_d))
     check_expect("decodeNEON 4x: source guard => physical 16B load/store in-bounds", s, z.unsat)
 
-    # Verify NEON 1x loops & 16B->12B StorePart tail
-    require("for si+16 <= n {" in arm64_src, "encodeNEON 1x loop guard missing")
-    require("for si+16 <= n && di+16 <= dn {" in arm64_src, "decodeNEON 1x loop guard missing")
-    require("if si+16 <= n && di+12 <= dn {" in arm64_src and "r.StorePart(dst[di : di+12])" in arm64_src,
-            "decodeNEON 16B->12B StorePart tail missing")
+    # Verify NEON 1x loops & 16B->12B StorePart tail with Z3 physical footprint checks
+    m_ne1 = re.search(r"for\s+si\+(\d+)\s*<=\s*n\s*\{\s*\n\s*in\s*:=\s*archsimd\.LoadUint8x16Array", arm64_src)
+    require(m_ne1 is not None, "Could not extract encodeNEON 1x guard")
+    g_ne1 = int(m_ne1.group(1))
+    s = z.Solver()
+    s.add(ni >= 0, ki >= 0, dni >= raw_enc_int, si + g_ne1 <= ni, z.Or(si + 16 > ni, di + 16 > dni))
+    check_expect("encodeNEON 1x: source guard => physical 16B load/store in-bounds", s, z.unsat)
+
+    m_nd1 = re.search(r"for\s+si\+(\d+)\s*<=\s*n\s*&&\s*di\+(\d+)\s*<=\s*dn\s*\{\s*\n\s*v0\s*:=\s*archsimd\.LoadUint8x16Array\(\(\*\[16\]uint8\)\(unsafe\.Add\(sp,\s*si\)\)\)\s*\n\s*vl,\s*vh", arm64_src)
+    require(m_nd1 is not None, "Could not extract decodeNEON 1x guard")
+    g_nd1_in, g_nd1_out = int(m_nd1.group(1)), int(m_nd1.group(2))
+    s = z.Solver()
+    s.add(ni >= 0, dn_d >= 0, si_d >= 0, di_d >= 0, si_d + g_nd1_in <= ni, di_d + g_nd1_out <= dn_d,
+          z.Or(si_d + 16 > ni, di_d + 16 > dn_d))
+    check_expect("decodeNEON 1x: source guard => physical 16B load/store in-bounds", s, z.unsat)
+
+    m_ndt = re.search(r"if\s+si\+(\d+)\s*<=\s*n\s*&&\s*di\+(\d+)\s*<=\s*dn\s*\{[^}]*r\.StorePart\(dst\[di\s*:\s*di\+12\]\)", arm64_src, re.S)
+    require(m_ndt is not None, "Could not extract decodeNEON 16B->12B StorePart tail guard")
+    g_ndt_in, g_ndt_out = int(m_ndt.group(1)), int(m_ndt.group(2))
+    s = z.Solver()
+    s.add(ni >= 0, dn_d >= 0, si_d >= 0, di_d >= 0, si_d + g_ndt_in <= ni, di_d + g_ndt_out <= dn_d,
+          z.Or(si_d + 16 > ni, di_d + 12 > dn_d))
+    check_expect("decodeNEON 16B->12B StorePart tail: source guard => physical load/StorePart in-bounds", s, z.unsat)
 
     print("\nAll modeled verification obligations passed.")
     print("Note: Compiler lowering & runtime memory safety are independently verified by guard-page & -race tests.")

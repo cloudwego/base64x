@@ -201,6 +201,26 @@ func TestSIMDAllTiersAndEncodings(t *testing.T) {
 				}
 			}
 
+			// Multi-block (>=300B) CRLF & JSON-escape SIMD-resume tests (including in-place).
+			chunk := strings.Repeat("QUJD", 25) // 100B base64 -> 75B raw
+			multiCRLF := chunk + "\r\n" + chunk + "\n" + chunk + "/w=="
+			wantMulti, _ := base64.StdEncoding.DecodeString(strings.ReplaceAll(strings.ReplaceAll(multiCRLF, "\r", ""), "\n", ""))
+			gotMulti, err := StdEncoding.DecodeString(multiCRLF)
+			if err != nil || !bytes.Equal(gotMulti, wantMulti) {
+				t.Fatalf("%s multi-block CRLF decode mismatch: err=%v", tr.name, err)
+			}
+			inPlaceMulti := []byte(multiCRLF)
+			nMulti, err := StdEncoding.Decode(inPlaceMulti, inPlaceMulti)
+			if err != nil || !bytes.Equal(inPlaceMulti[:nMulti], wantMulti) {
+				t.Fatalf("%s multi-block CRLF in-place decode mismatch: n=%d err=%v", tr.name, nMulti, err)
+			}
+			multiJSON := chunk + `\r\n` + chunk + `\/w\u003d\u003D`
+			wantMultiJSON, _ := base64.StdEncoding.DecodeString(chunk + chunk + "/w==")
+			gotMultiJSON, err := JSONStdEncoding.DecodeString(multiJSON)
+			if err != nil || !bytes.Equal(gotMultiJSON, wantMultiJSON) {
+				t.Fatalf("%s multi-block JSON escape decode mismatch: err=%v", tr.name, err)
+			}
+
 			// DecodeUnsafe remaining capacity & prefix preservation (exact small cap succeeds, too small fails).
 			exact := make([]byte, 0, 1)
 			if n, err := StdEncoding.DecodeUnsafe(&exact, []byte("TQ==")); err != nil || n != 1 || string(exact) != "M" {

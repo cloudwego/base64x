@@ -41,10 +41,11 @@ jobs:
       - name: Full Test Suite (-race, default Go 1.28)
         run: go test -race -count=1 ./...
 
-      - name: Fallback & Vet Checks
+      - name: Fallback, Cross-Arch & Vet Checks
         run: |
           go test -tags=noasm -count=1 .
           go test -tags=appengine -count=1 .
+          GOOS=linux GOARCH=riscv64 CGO_ENABLED=0 go test -run '^$' -exec=/usr/bin/true .
           go vet -unsafeptr=false .
 
   go128-simd-arm64:
@@ -73,8 +74,9 @@ jobs:
       - name: Full Test Suite (-race, ARM64 NEON)
         run: go test -race -count=1 ./...
 
-      - name: Fallback & Vet Checks
+      - name: Fallback, Cross-Arch & Vet Checks
         run: |
           go test -tags=noasm -count=1 .
           go test -tags=appengine -count=1 .
+          GOOS=linux GOARCH=riscv64 CGO_ENABLED=0 go test -run '^$' -exec=/usr/bin/true .
           go vet -unsafeptr=false .

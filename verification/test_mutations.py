@@ -58,10 +58,12 @@ def run_mutations() -> None:
         ("remove short-padding guard", "simd", "if pad+nb != 4 {", "if false {", False, "Missing strict short-padding guard"),
         ("reintroduce unsafe LoadUint8x64Part", "simd", "copy(tmp[:48], src[si:si+48])", "_, _ = archsimd.LoadUint8x64Part(src[si:])", False, "Unsafe LoadUint8x64Part found"),
         ("regress Raw EncodedLen in base64x.go", "base64x", "return n/3*4 + (n%3*8+5)/6", "return (n*8 + 5) / 6", False, "Raw EncodedLen overflow-safe formula missing"),
-        ("corrupt ARM64 NEON pMask0 (Z3 sat)", "arm64", "0x0000003F", "0x0000001F", False, "ARM64 NEON 4x6->3B shift+OR bit-packing exact: got sat, expected unsat"),
-        ("corrupt ARM64 NEON ShiftAllLeft(18->17) (Z3 sat)", "arm64", "And(pMask0).ShiftAllLeft(18)", "And(pMask0).ShiftAllLeft(17)", False, "ARM64 NEON 4x6->3B shift+OR bit-packing exact: got sat, expected unsat"),
+        ("corrupt ARM64 NEON pMask0 (Z3 sat)", "arm64", "0x0000003F", "0x0000001F", False, "ARM64 NEON 4x6->3B shift+OR bit-packing exact (site #1/6): got sat, expected unsat"),
+        ("corrupt ARM64 NEON ShiftAllLeft(18->17) site #1 (Z3 sat)", "arm64", "s0.And(pMask0).ShiftAllLeft(18)", "s0.And(pMask0).ShiftAllLeft(17)", False, "ARM64 NEON 4x6->3B shift+OR bit-packing exact (site #1/6): got sat, expected unsat"),
+        ("corrupt ARM64 NEON ShiftAllLeft(18->17) 1x site #5 (Z3 sat)", "arm64", "r := s.And(pMask0).ShiftAllLeft(18)", "r := s.And(pMask0).ShiftAllLeft(17)", False, "ARM64 NEON 4x6->3B shift+OR bit-packing exact (site #5/6): got sat, expected unsat"),
         ("corrupt ARM64 NEON Std delta", "arm64", "uint8(0x2f), uint8(0xfd)", "uint8(0x2f), uint8(0xfe)", False, "NEON Std etVal/deltaVal diverged"),
         ("weaken ARM64 encodeNEON 4x guard 52->48 (Z3 sat)", "arm64", "for si+52 <= n {", "for si+48 <= n {", False, "encodeNEON 4x: source guard => physical 16B load/store in-bounds: got sat, expected unsat"),
+        ("weaken ARM64 decodeNEON 1x guard 16->12 (Z3 sat)", "arm64", "for si+16 <= n && di+16 <= dn {", "for si+16 <= n && di+12 <= dn {", False, "decodeNEON 1x: source guard => physical 16B load/store in-bounds: got sat, expected unsat"),
     ]
 
     for name, target, old, new, replace_all, expected_substr in mutations:

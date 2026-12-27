@@ -128,10 +128,26 @@ func TestSIMDNEONAllTiersAndEncodings(t *testing.T) {
 				}
 			}
 
-			// Short padded tails & JSON escapes (including raw unescaped CR/LF rejection).
+			// Short padded tails must be rejected across Std, URL, and JSON.
 			for _, bad := range []string{
 				"AB=", "QUJD/w=", "QUJD/w=\n", "QQ=\n",
 				strings.Repeat("QUJD", 16) + "/w=",
+				strings.Repeat("QUJD", 64) + "/w=",
+			} {
+				if ret, err := StdEncoding.DecodeString(bad); err == nil || ret != nil {
+					t.Fatalf("%s StdEncoding accepted %q", tr.name, bad)
+				}
+				if ret, err := JSONStdEncoding.DecodeString(bad); err == nil || ret != nil {
+					t.Fatalf("%s JSONStdEncoding accepted %q", tr.name, bad)
+				}
+			}
+			for _, bad := range []string{"QUJD_w=", strings.Repeat("QUJD", 64) + "_w="} {
+				var ci base64.CorruptInputError
+				if ret, err := URLEncoding.DecodeString(bad); err == nil || ret != nil || !errors.As(err, &ci) {
+					t.Fatalf("%s URLEncoding(%q): ret=%q err=%v", tr.name, bad, ret, err)
+				}
+			}
+			for _, bad := range []string{
 				`QUJD/w\u003d`, `QUJD\`, `QUJD\u00`, `QUJD\u00GG`, `QUJD\u0080AAA`,
 				"QU\nJD", "QU\rJD", "QUJD/w==\n",
 			} {
@@ -146,10 +162,39 @@ func TestSIMDNEONAllTiersAndEncodings(t *testing.T) {
 				t.Fatalf("%s valid JSON escape mismatch: got=%x want=%x err=%v", tr.name, gotJSON, wantJSON, err)
 			}
 
-			// DecodeUnsafe remaining capacity & prefix preservation.
+			// Multi-block (>=300B) CRLF & JSON-escape SIMD-resume tests (including in-place).
+			chunk := strings.Repeat("QUJD", 25) // 100B base64 -> 75B raw
+			multiCRLF := chunk + "\r\n" + chunk + "\n" + chunk + "/w=="
+			wantMulti, _ := base64.StdEncoding.DecodeString(strings.ReplaceAll(strings.ReplaceAll(multiCRLF, "\r", ""), "\n", ""))
+			gotMulti, err := StdEncoding.DecodeString(multiCRLF)
+			if err != nil || !bytes.Equal(gotMulti, wantMulti) {
+				t.Fatalf("%s multi-block CRLF decode mismatch: err=%v", tr.name, err)
+			}
+			inPlaceMulti := []byte(multiCRLF)
+			nMulti, err := StdEncoding.Decode(inPlaceMulti, inPlaceMulti)
+			if err != nil || !bytes.Equal(inPlaceMulti[:nMulti], wantMulti) {
+				t.Fatalf("%s multi-block CRLF in-place decode mismatch: n=%d err=%v", tr.name, nMulti, err)
+			}
+			multiJSON := chunk + `\r\n` + chunk + `\/w\u003d\u003D`
+			wantMultiJSON, _ := base64.StdEncoding.DecodeString(chunk + chunk + "/w==")
+			gotMultiJSON, err := JSONStdEncoding.DecodeString(multiJSON)
+			if err != nil || !bytes.Equal(gotMultiJSON, wantMultiJSON) {
+				t.Fatalf("%s multi-block JSON escape decode mismatch: err=%v", tr.name, err)
+			}
+
+			// DecodeUnsafe remaining capacity & prefix preservation (both small scalar & large NEON-scale).
 			exact := make([]byte, 0, 1)
 			if n, err := StdEncoding.DecodeUnsafe(&exact, []byte("TQ==")); err != nil || n != 1 || string(exact) != "M" {
 				t.Fatalf("%s DecodeUnsafe exact cap failed: n=%d err=%v buf=%q", tr.name, n, err, exact)
+			}
+			largeIn := bytes.Repeat([]byte("QUJD"), 20) // 80B -> 60B (exercises NEON 4x + StorePart)
+			largeDst := make([]byte, 0, 60)
+			if n, err := StdEncoding.DecodeUnsafe(&largeDst, largeIn); err != nil || n != 60 {
+				t.Fatalf("%s DecodeUnsafe NEON-scale exact cap failed: n=%d err=%v", tr.name, n, err)
+			}
+			shortLarge := make([]byte, 0, 59)
+			if n, err := StdEncoding.DecodeUnsafe(&shortLarge, largeIn); err == nil || n != 0 || len(shortLarge) != 0 {
+				t.Fatalf("%s DecodeUnsafe NEON-scale short cap should fail: n=%d err=%v len=%d", tr.name, n, err, len(shortLarge))
 			}
 			dst := make([]byte, 0, 8)
 			buf := append(dst[:0:8], "PRE"...)
