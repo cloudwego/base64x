@@ -126,8 +126,16 @@ def rfc_dec_spec(alphabet: str) -> list[int]:
     return spec
 
 
-def verify_source(src: str, sha: str = "", commit: str = "") -> None:
+def verify_source(src: str, sha: str = "", commit: str = "", base64x_src: str | None = None) -> None:
     print(f"=== 0. Binding Source & Extracting Live Constants (commit={commit}, sha256={sha[:16]}..., z3={z.get_version_string()}) ===")
+
+    if base64x_src is None:
+        base64x_path = default_source_path().parent / "base64x.go"
+        if base64x_path.exists():
+            base64x_src = base64x_path.read_text(encoding="utf-8")
+    if base64x_src is not None:
+        require("return n/3*4 + (n%3*8+5)/6" in base64x_src, "base64x.go Raw EncodedLen overflow-safe formula missing")
+        require("return n/4*3 + n%4*6/8" in base64x_src, "base64x.go Raw DecodedLen overflow-safe formula missing")
 
     # 0a. Alphabets
     alph_std = parse_go_array(src, "simdAlphabetStd", 64)
@@ -165,6 +173,19 @@ def verify_source(src: str, sha: str = "", commit: str = "") -> None:
     avx2_madd2 = extract_hex_const(src, r"madd2\s*:=\s*archsimd\.BroadcastUint32x8\((0x[0-9a-fA-F]+)\)", "avx2_madd2")
     require(madd1_const == avx2_madd1 and madd2_const == avx2_madd2, "AVX-512 and AVX2 madd constants diverged")
 
+    # Extract AVX2 encode thresholds (c51, c26, c13) and AVX2 decode special-byte deltas directly from source
+    m_c51 = re.search(r"c51\s*:=\s*archsimd\.BroadcastUint8x32\((\d+)\)", src)
+    m_c26 = re.search(r"c26\s*:=\s*archsimd\.BroadcastUint8x32\((\d+)\)", src)
+    m_c13 = re.search(r"c13\s*:=\s*archsimd\.BroadcastUint8x32\((\d+)\)", src)
+    require(m_c51 is not None and m_c26 is not None and m_c13 is not None, "Could not extract AVX2 encode thresholds c51/c26/c13")
+    c51_val, c26_val, c13_val = int(m_c51.group(1)), int(m_c26.group(1)), int(m_c13.group(1))
+
+    m_std_et = re.search(r"etVal,\s*deltaVal\s*:=\s*uint8\((0x[0-9a-fA-F]+)\),\s*uint8\((0x[0-9a-fA-F]+)\)", src)
+    m_url_et = re.search(r"etVal,\s*deltaVal\s*=\s*uint8\((0x[0-9a-fA-F]+)\),\s*uint8\((0x[0-9a-fA-F]+)\)", src)
+    require(m_std_et is not None and m_url_et is not None, "Could not extract AVX2 decode etVal/deltaVal")
+    std_et, std_delta = int(m_std_et.group(1), 16), int(m_std_et.group(2), 16)
+    url_et, url_delta = int(m_url_et.group(1), 16), int(m_url_et.group(2), 16)
+
     # 0d. Verify critical source guards are present (prevents silent removal by mutation)
     require("LoadUint8x64Part" not in src, "Unsafe LoadUint8x64Part found in source (B1 regression)")
     require("if pad+nb != 4 {" in src, "Missing strict short-padding guard `if pad+nb != 4 {`")
@@ -183,16 +204,18 @@ def verify_source(src: str, sha: str = "", commit: str = "") -> None:
     ]:
         require(arr[:16] == arr[16:], f"{nm} upper/lower 128-bit lanes do not match")
 
-    # 0f. Verify vbmiEncShuf and vbmiDecPack generator formulas in source
-    require(re.search(r"a\[4\*g\+0\]\s*=\s*uint8\(3\*g\s*\+\s*1\)", src) is not None and
+    # 0f. Verify vbmiEncShuf and vbmiDecPack generator loop bounds & formulas in source
+    require(re.search(r"vbmiEncShuf\s*=\s*func\(\)\s*\[64\]uint8\s*\{[^}]*for\s+g\s*:=\s*0;\s*g\s*<\s*16;\s*g\+\+", src, re.S) is not None and
+            re.search(r"a\[4\*g\+0\]\s*=\s*uint8\(3\*g\s*\+\s*1\)", src) is not None and
             re.search(r"a\[4\*g\+1\]\s*=\s*uint8\(3\*g\s*\+\s*0\)", src) is not None and
             re.search(r"a\[4\*g\+2\]\s*=\s*uint8\(3\*g\s*\+\s*2\)", src) is not None and
             re.search(r"a\[4\*g\+3\]\s*=\s*uint8\(3\*g\s*\+\s*1\)", src) is not None,
-            "vbmiEncShuf generator formula changed")
-    require(re.search(r"a\[3\*g\+0\]\s*=\s*uint8\(4\*g\s*\+\s*2\)", src) is not None and
+            "vbmiEncShuf generator loop bound or formula changed")
+    require(re.search(r"vbmiDecPack\s*=\s*func\(\)\s*\[64\]uint8\s*\{[^}]*for\s+g\s*:=\s*0;\s*g\s*<\s*16;\s*g\+\+", src, re.S) is not None and
+            re.search(r"a\[3\*g\+0\]\s*=\s*uint8\(4\*g\s*\+\s*2\)", src) is not None and
             re.search(r"a\[3\*g\+1\]\s*=\s*uint8\(4\*g\s*\+\s*1\)", src) is not None and
             re.search(r"a\[3\*g\+2\]\s*=\s*uint8\(4\*g\s*\+\s*0\)", src) is not None,
-            "vbmiDecPack generator formula changed")
+            "vbmiDecPack generator loop bound or formula changed")
 
     vbmi_enc_shuf = []
     for g in range(16):
@@ -248,8 +271,8 @@ def verify_source(src: str, sha: str = "", commit: str = "") -> None:
     print("\n=== 2. AVX2 Encode LUT (Source-Extracted, Std & URL) ===")
     for name, alph, lut in [("Std", alph_std, avx2_enc_lut_std[:16]), ("URL", alph_url, avx2_enc_lut_url[:16])]:
         idx = z.BitVec("idx", 8)
-        sub51 = z.If(z.UGT(idx, 51), idx - 51, z.BitVecVal(0, 8))
-        lt26 = z.If(z.ULT(idx, 26), z.BitVecVal(13, 8), z.BitVecVal(0, 8))
+        sub51 = z.If(z.UGT(idx, c51_val), idx - c51_val, z.BitVecVal(0, 8))
+        lt26 = z.If(z.ULT(idx, c26_val), z.BitVecVal(c13_val, 8), z.BitVecVal(0, 8))
         lidx = sub51 + lt26
         out = idx + z.If(z.ULT(lidx, 16), bv_table(lut, lidx), z.BitVecVal(0, 8))
         expected = bv_table(alph, idx)
@@ -282,30 +305,44 @@ def verify_source(src: str, sha: str = "", commit: str = "") -> None:
         s.add(z.Or(err == valid, z.And(valid, v != sv)))
         check_expect(f"AVX-512VBMI VPERMI2B decode+validate ({name}) exact", s, z.unsat)
 
-    # VPMADDUBSW + VPMADDWD non-saturation & exact bit-packing
+    # VPMADDUBSW + VPMADDWD non-saturation & exact bit-packing (extract ALL 4 signed byte coefficients!)
+    def to_i8(x: int) -> int:
+        x &= 0xFF
+        return x - 256 if x >= 128 else x
+
+    def to_i16(x: int) -> int:
+        x &= 0xFFFF
+        return x - 65536 if x >= 32768 else x
+
     v0, v1, v2, v3 = z.BitVecs("v0 v1 v2 v3", 8)
-    m1_lo = madd1_const & 0xFF
-    m1_hi = (madd1_const >> 8) & 0xFF
-    m2_lo = madd2_const & 0xFFFF
-    m2_hi = (madd2_const >> 16) & 0xFFFF
+    m1_b0 = to_i8(madd1_const)
+    m1_b1 = to_i8(madd1_const >> 8)
+    m1_b2 = to_i8(madd1_const >> 16)
+    m1_b3 = to_i8(madd1_const >> 24)
+    m2_lo = to_i16(madd2_const)
+    m2_hi = to_i16(madd2_const >> 16)
     # Signed 16-bit products before saturation (must stay within [-32768, 32767])
-    p0_wide = z.ZeroExt(24, v0) * z.BitVecVal(m1_lo, 32) + z.ZeroExt(24, v1) * z.BitVecVal(m1_hi, 32)
-    p1_wide = z.ZeroExt(24, v2) * z.BitVecVal(m1_lo, 32) + z.ZeroExt(24, v3) * z.BitVecVal(m1_hi, 32)
+    p0_wide = z.ZeroExt(24, v0) * z.BitVecVal(m1_b0, 32) + z.ZeroExt(24, v1) * z.BitVecVal(m1_b1, 32)
+    p1_wide = z.ZeroExt(24, v2) * z.BitVecVal(m1_b2, 32) + z.ZeroExt(24, v3) * z.BitVecVal(m1_b3, 32)
     pre_v = [z.ULT(v0, 64), z.ULT(v1, 64), z.ULT(v2, 64), z.ULT(v3, 64)]
     check_non_vacuous("VPMADDUBSW non-saturation", pre_v)
     s = z.Solver()
-    s.add(*pre_v, z.Or(z.UGT(p0_wide, 32767), z.UGT(p1_wide, 32767)))
-    check_expect("VPMADDUBSW (DotProductPairsSaturated) never saturates for valid sextets (max 4095 < 32767)", s, z.unsat)
+    s.add(*pre_v, z.Or(p0_wide > 32767, p0_wide < -32768, p1_wide > 32767, p1_wide < -32768))
+    check_expect("VPMADDUBSW (DotProductPairsSaturated) never saturates for valid sextets (all 4 bytes)", s, z.unsat)
 
     dw = p0_wide * z.BitVecVal(m2_lo, 32) + p1_wide * z.BitVecVal(m2_hi, 32)
-    # Full 64B AVX-512VBMI pack: group g puts byte [2,1,0] of dword g at output [3*g, 3*g+1, 3*g+2]
+    # Full 64B AVX-512VBMI pack: verify vbmi_dec_pack maps all 16 dwords -> contiguous 48 output bytes
+    want_48 = []
+    for g in range(16):
+        want_48.extend([4 * g + 2, 4 * g + 1, 4 * g + 0])
+    require(vbmi_dec_pack[:48] == want_48, f"VBMI full 64B decode pack mismatch: got {vbmi_dec_pack[:48]}, want {want_48}")
     out0, out1, out2 = z.Extract(23, 16, dw), z.Extract(15, 8, dw), z.Extract(7, 0, dw)
     ref0 = z.Concat(z.Extract(5, 0, v0), z.Extract(5, 4, v1))
     ref1 = z.Concat(z.Extract(3, 0, v1), z.Extract(5, 2, v2))
     ref2 = z.Concat(z.Extract(1, 0, v2), z.Extract(5, 0, v3))
     s = z.Solver()
     s.add(*pre_v, z.Or(out0 != ref0, out1 != ref1, out2 != ref2))
-    check_expect("VPMADDUBSW + VPMADDWD + VPERMB 4x6->3B bit-packing exact", s, z.unsat)
+    check_expect("VPMADDUBSW + VPMADDWD + VPERMB 4x6->3B bit-packing exact (all 4 madd1 bytes)", s, z.unsat)
 
     # Full-vector 32B AVX2 decode pack (avx2DecPack + avx2DecPerm):
     # Input: 8 dwords (32 bytes), dword g has valid decoded bytes at [4*g+2, 4*g+1, 4*g+0].
@@ -335,8 +372,8 @@ def verify_source(src: str, sha: str = "", commit: str = "") -> None:
     # --- 4. AVX2 Decode (Source-Extracted Inverted-Mask & Delta) ---
     print("\n=== 4. AVX2 Decode (Source-Extracted Inverted-Mask & Delta) ===")
     for name, alph_str, shift_tab, inv_mask, et_val, delta_val in [
-        ("Std", RFC_STD, avx2_dec_shift_std[:16], avx2_dec_invmask_std[:16], 0x2F, (-3) & 0xFF),
-        ("URL", RFC_URL, avx2_dec_shift_url[:16], avx2_dec_invmask_url[:16], 0x5F, 33),
+        ("Std", RFC_STD, avx2_dec_shift_std[:16], avx2_dec_invmask_std[:16], std_et, std_delta),
+        ("URL", RFC_URL, avx2_dec_shift_url[:16], avx2_dec_invmask_url[:16], url_et, url_delta),
     ]:
         spec = rfc_dec_spec(alph_str)
         c = z.BitVec("c", 8)
@@ -355,7 +392,7 @@ def verify_source(src: str, sha: str = "", commit: str = "") -> None:
     # 5a. Signed int64 & int32 overflow freedom for EncodedLen / DecodedLen
     for bits, label in [(64, "int64"), (32, "int32")]:
         max_int = (1 << (bits - 1)) - 1
-        max_enc_n = (max_int // 4) * 3 - 2  # largest n whose Std EncodedLen fits in signed int
+        max_enc_n = (max_int // 4) * 3 - 2  # conservative safe domain where Std/Raw EncodedLen fit in signed int
         n_bv = z.BitVec("n_bv", bits)
         # Raw DecodedLen: n/4*3 + n%4*6/8 == floor(n*6/8) without overflow for ALL 0 <= n <= max_int
         n_ext = z.ZeroExt(4, n_bv)
@@ -396,6 +433,7 @@ def verify_source(src: str, sha: str = "", commit: str = "") -> None:
             z.Or(
                 di + out_foot > dni,              # output store fits purely from API precondition!
                 si + in_step > ni,                # input step in-bounds
+                (si + in_step) * 4 != (di + out_step) * 3,  # inductive invariant 4*si' == 3*di' preserved!
                 (ni - (si + in_step)) >= (ni - si),  # strict ranking decrease
             ),
         )

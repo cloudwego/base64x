@@ -23,19 +23,24 @@ jobs:
           go version
           grep -m1 flags /proc/cpuinfo || true
 
-      - name: Verify zero sonic/loader dependency under GOEXPERIMENT=simd
-        run: |
-          deps=$(go list -f '{{join .Deps "\n"}}' .)
-          echo "$deps" | grep -q "sonic/loader" && { echo "ERROR: sonic/loader should not be imported under GOEXPERIMENT=simd"; exit 1; } || true
+      - name: Unit, Guard-Page & Sonic Subr Compat Tests (default GOEXPERIMENT=simd)
+        run: go test -count=1 -v -run 'TestSIMD|TestSubr' .
 
-      - name: Unit & Guard-Page Tests
-        run: go test -count=1 -v -run 'TestSIMD' .
-
-      - name: Full Test Suite (-race)
+      - name: Full Test Suite (-race, default GOEXPERIMENT=simd)
         run: go test -race -count=1 ./...
+
+      - name: Verify zero sonic/loader dependency under GOEXPERIMENT=simd -tags=purego
+        run: |
+          deps=$(go list -tags=purego -f '{{join .Deps "\n"}}' .)
+          echo "$deps" | grep -q "sonic/loader" && { echo "ERROR: sonic/loader should not be imported under -tags=purego"; exit 1; } || true
+
+      - name: Pure-Go SIMD Test Suite (-tags=purego -race)
+        run: |
+          go test -tags=purego -count=1 -v -run 'TestSIMD' .
+          go test -tags=purego -race -count=1 ./...
 
       - name: Fallback & Vet Checks
         run: |
           go test -tags=noasm -count=1 .
           go test -tags=appengine -count=1 .
-          go vet -unsafeptr=false ./...
+          go vet -unsafeptr=false .

@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Mutation test suite for verification/prove_go127_simd.py.
+"""Targeted mutation test suite for verification/prove_go127_simd.py.
 
-Confirms that corrupting real tables, permutes, bitmasks, or safety guards in
-base64x_simd_amd64.go causes prove_go127_simd.verify_source() to FAIL.
+Confirms that corrupting real tables, permutes, bitmasks, multipliers, deltas,
+or safety guards in base64x_simd_amd64.go / base64x.go causes the SPECIFIC
+expected verification obligation to fail (not an unrelated error/timeout).
 """
 
 import contextlib
@@ -29,35 +30,50 @@ import prove_go127_simd as proof  # noqa: E402
 
 def run_mutations() -> None:
     src, sha, commit = proof.load_go_source()
+    base64x_src = (proof.default_source_path().parent / "base64x.go").read_text(encoding="utf-8")
 
     # Baseline must pass.
     with contextlib.redirect_stdout(io.StringIO()):
-        proof.verify_source(src, sha=sha, commit=commit)
+        proof.verify_source(src, sha=sha, commit=commit, base64x_src=base64x_src)
     print("[OK] Baseline proof passes.")
 
+    # (name, target_file, old, new, replace_all, expected_error_substring)
     mutations = [
-        ("corrupt avx2DecPack both lanes", "2, 1, 0, 6, 5, 4,", "0, 1, 2, 6, 5, 4,", True),
-        ("corrupt avx2DecPerm", "0, 1, 2, 4, 5, 6, 3, 7", "0, 1, 2, 3, 4, 5, 6, 7", False),
-        ("corrupt encode mask0 (Z3 sat)", "0x0FC0FC00", "0x00000000", True),
-        ("corrupt decode madd1 (Z3 sat)", "0x01400140", "0x01400141", True),
-        ("corrupt AVX2 encode LUT (Z3 sat)", "71, 252, 252, 252,", "72, 252, 252, 252,", True),
-        ("remove short-padding guard", "if pad+nb != 4 {", "if false {", False),
-        ("reintroduce unsafe LoadUint8x64Part", "copy(tmp[:48], src[si:si+48])", "_, _ = archsimd.LoadUint8x64Part(src[si:])", False),
+        ("corrupt avx2DecPack both lanes", "simd", "2, 1, 0, 6, 5, 4,", "0, 1, 2, 6, 5, 4,", True, "AVX2 full 32B decode pack+perm mismatch"),
+        ("corrupt avx2DecPerm", "simd", "0, 1, 2, 4, 5, 6, 3, 7", "0, 1, 2, 3, 4, 5, 6, 7", False, "AVX2 full 32B decode pack+perm mismatch"),
+        ("corrupt encode mask0 (Z3 sat)", "simd", "0x0FC0FC00", "0x00000000", True, "MulHigh/Mul unpack exact (all 2^24): got sat, expected unsat"),
+        ("corrupt decode madd1 low16 (Z3 sat)", "simd", "0x01400140", "0x01400141", True, "4x6->3B bit-packing exact (all 4 madd1 bytes): got sat, expected unsat"),
+        ("corrupt decode madd1 high16 (Z3 sat)", "simd", "0x01400140", "0x01410140", True, "4x6->3B bit-packing exact (all 4 madd1 bytes): got sat, expected unsat"),
+        ("corrupt AVX2 encode LUT (Z3 sat)", "simd", "71, 252, 252, 252,", "72, 252, 252, 252,", True, "AVX2 Encode LUT (Std) exact for all 64 symbols: got sat, expected unsat"),
+        ("corrupt AVX2 special-byte delta (Z3 sat)", "simd", "uint8(0x2f), uint8(0xfd)", "uint8(0x2f), uint8(0xfe)", False, "AVX2 inverted-mask decode+validate (Std) exact: got sat, expected unsat"),
+        ("corrupt vbmiDecPack loop bound", "simd", "vbmiDecPack = func() [64]uint8 {\n\t\tvar a [64]uint8\n\t\tfor g := 0; g < 16; g++ {", "vbmiDecPack = func() [64]uint8 {\n\t\tvar a [64]uint8\n\t\tfor g := 0; g < 15; g++ {", False, "vbmiDecPack generator loop bound or formula changed"),
+        ("remove short-padding guard", "simd", "if pad+nb != 4 {", "if false {", False, "Missing strict short-padding guard"),
+        ("reintroduce unsafe LoadUint8x64Part", "simd", "copy(tmp[:48], src[si:si+48])", "_, _ = archsimd.LoadUint8x64Part(src[si:])", False, "Unsafe LoadUint8x64Part found"),
+        ("regress Raw EncodedLen in base64x.go", "base64x", "return n/3*4 + (n%3*8+5)/6", "return (n*8 + 5) / 6", False, "Raw EncodedLen overflow-safe formula missing"),
     ]
 
-    for name, old, new, replace_all in mutations:
-        if old not in src:
-            raise RuntimeError(f"Mutation target not found for {name}: {old!r}")
-        mutated = src.replace(old, new) if replace_all else src.replace(old, new, 1)
+    for name, target, old, new, replace_all, expected_substr in mutations:
+        cur_simd, cur_b64 = src, base64x_src
+        if target == "simd":
+            if old not in cur_simd:
+                raise RuntimeError(f"Mutation target not found for {name}: {old!r}")
+            cur_simd = cur_simd.replace(old, new) if replace_all else cur_simd.replace(old, new, 1)
+        else:
+            if old not in cur_b64:
+                raise RuntimeError(f"Mutation target not found for {name}: {old!r}")
+            cur_b64 = cur_b64.replace(old, new) if replace_all else cur_b64.replace(old, new, 1)
+
         try:
             with contextlib.redirect_stdout(io.StringIO()):
-                proof.verify_source(mutated, sha="mutated", commit="mutated")
+                proof.verify_source(cur_simd, sha="mutated", commit="mutated", base64x_src=cur_b64)
         except RuntimeError as exc:
+            if expected_substr not in str(exc):
+                raise RuntimeError(f"Mutation {name!r} failed with unexpected error: {exc!r} (expected {expected_substr!r})") from exc
             print(f"[OK] Mutation caught ({name}): {exc}")
         else:
             raise RuntimeError(f"MUTATION ESCAPED! Proof unexpectedly passed for: {name}")
 
-    print(f"\nALL {len(mutations)} MUTATION TESTS CAUGHT.")
+    print(f"\nALL {len(mutations)} TARGETED MUTATION TESTS CAUGHT.")
 
 
 if __name__ == "__main__":

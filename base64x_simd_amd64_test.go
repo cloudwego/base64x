@@ -64,7 +64,7 @@ func TestSIMDAllTiersAndEncodings(t *testing.T) {
 		hasAVX512VBMI, hasAVX2 = origVBMI, origAVX2
 	}()
 
-	// Deterministic sizes covering all loop/tail thresholds (0..512 + large).
+	// Deterministic sizes covering all loop/tail thresholds (0..300 + 511..4096).
 	sizes := make([]int, 0, 520)
 	for sz := 0; sz <= 300; sz++ {
 		sizes = append(sizes, sz)
@@ -137,7 +137,7 @@ func TestSIMDAllTiersAndEncodings(t *testing.T) {
 				}
 			}
 
-			// Invalid byte at every position across vector + tail sizes.
+			// Invalid byte at boundary/middle positions across vector + tail sizes.
 			for _, inLen := range []int{4, 16, 32, 64, 80, 260} {
 				base := bytes.Repeat([]byte("A"), inLen)
 				for _, badByte := range []byte{'!', '@', 0x00, 0x7f, 0x80, 0xff} {

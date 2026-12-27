@@ -8,7 +8,7 @@ require (
 )
 
 require (
-	github.com/bytedance/sonic/loader v0.5.1 // indirect
+	github.com/bytedance/sonic/loader v0.5.3 // indirect
 	github.com/klauspost/cpuid/v2 v2.2.9 // indirect
 	golang.org/x/sys v0.22.0 // indirect
 )

@@ -24,8 +24,10 @@ import (
 )
 
 // Pure-Go SIMD backend using Go 1.27's simd/archsimd package.
-// Zero runtime executable memory mapping (W^X safe) and zero dependency on
-// github.com/bytedance/sonic/loader.
+// Under GOEXPERIMENT=simd -tags=purego, this backend eliminates runtime executable
+// memory mapping (W^X safe) and drops the github.com/bytedance/sonic/loader dependency.
+// Under default GOEXPERIMENT=simd (without -tags=purego), base64x_subr_native_amd64.go
+// keeps _subr__b64decode/_subr__b64encode populated for Sonic JIT compatibility.
 //
 // Runtime dispatch order on amd64:
 //   1. AVX-512VBMI (VPERMB / VPERMI2B, 4x unrolled: 192B->256B encode, 256B->192B decode)

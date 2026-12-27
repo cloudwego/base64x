@@ -1,5 +1,5 @@
-//go:build (!go1.27 || !goexperiment.simd) && amd64 && !noasm && !appengine
-// +build !go1.27 !goexperiment.simd
+//go:build (!go1.27 || !goexperiment.simd || !purego) && amd64 && !noasm && !appengine
+// +build !go1.27 !goexperiment.simd !purego
 // +build amd64
 // +build !noasm
 // +build !appengine
