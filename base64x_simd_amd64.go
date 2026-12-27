@@ -1,0 +1,646 @@
+// Copyright 2026 CloudWeGo Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build go1.27 && goexperiment.simd && amd64 && !noasm && !appengine
+// +build go1.27,goexperiment.simd,amd64,!noasm,!appengine
+
+package base64x
+
+import (
+	"encoding/base64"
+	"simd/archsimd"
+	"unsafe"
+)
+
+// Pure-Go SIMD backend using Go 1.27's simd/archsimd package.
+// Zero runtime executable memory mapping (W^X safe) and zero dependency on
+// github.com/bytedance/sonic/loader.
+//
+// Runtime dispatch order on amd64:
+//   1. AVX-512VBMI (VPERMB / VPERMI2B, 2x unrolled: 96B->128B encode, 128B->96B decode)
+//   2. AVX2        (VPSHUFB / VPMADDUBSW / VPMADDWD, 2x unrolled: 48B->64B encode, 64B->48B decode)
+//   3. Scalar      (RFC 4648 + CRLF + JSON escape block decoder)
+
+var (
+	hasAVX512VBMI = archsimd.X86.AVX512VBMI()
+	hasAVX2       = archsimd.X86.AVX2()
+
+	simdAlphabetStd = [64]uint8{
+		'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
+		'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'a', 'b', 'c', 'd', 'e', 'f',
+		'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
+		'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '+', '/',
+	}
+	simdAlphabetURL = [64]uint8{
+		'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
+		'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'a', 'b', 'c', 'd', 'e', 'f',
+		'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
+		'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '-', '_',
+	}
+
+	vbmiEncShuf = func() [64]uint8 {
+		var a [64]uint8
+		for g := 0; g < 16; g++ {
+			a[4*g+0] = uint8(3*g + 1)
+			a[4*g+1] = uint8(3*g + 0)
+			a[4*g+2] = uint8(3*g + 2)
+			a[4*g+3] = uint8(3*g + 1)
+		}
+		return a
+	}()
+
+	vbmiDecPack = func() [64]uint8 {
+		var a [64]uint8
+		for g := 0; g < 16; g++ {
+			a[3*g+0] = uint8(4*g + 2)
+			a[3*g+1] = uint8(4*g + 1)
+			a[3*g+2] = uint8(4*g + 0)
+		}
+		return a
+	}()
+
+	vbmiDecLUT0Std, vbmiDecLUT1Std = buildVBMIDecLUT(&simdAlphabetStd)
+	vbmiDecLUT0URL, vbmiDecLUT1URL = buildVBMIDecLUT(&simdAlphabetURL)
+
+	scalarDecTabStd = buildScalarDecTab(&simdAlphabetStd)
+	scalarDecTabURL = buildScalarDecTab(&simdAlphabetURL)
+
+	avx2EncShuf4 = [32]int8{
+		5, 4, 6, 5, 8, 7, 9, 8, 11, 10, 12, 11, 14, 13, 15, 14,
+		1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10,
+	}
+	avx2EncLUTStd = [32]uint8{
+		71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, 237, 240, 'A', 0, 0,
+		71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, 237, 240, 'A', 0, 0,
+	}
+	avx2EncLUTURL = [32]uint8{
+		71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, 239, 32, 'A', 0, 0,
+		71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, 239, 32, 'A', 0, 0,
+	}
+	avx2DecShiftStd = [32]uint8{
+		0x00, 0x00, 0x13, 0x04, 0xbf, 0xbf, 0xb9, 0xb9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x13, 0x04, 0xbf, 0xbf, 0xb9, 0xb9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	}
+	avx2DecMaskStd = [32]uint8{
+		0xa8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf0, 0x54, 0x50, 0x50, 0x50, 0x54,
+		0xa8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf0, 0x54, 0x50, 0x50, 0x50, 0x54,
+	}
+	avx2DecShiftURL = [32]uint8{
+		0x00, 0x00, 0x11, 0x04, 0xbf, 0xbf, 0xb9, 0xb9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x11, 0x04, 0xbf, 0xbf, 0xb9, 0xb9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	}
+	avx2DecMaskURL = [32]uint8{
+		0xa8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf0, 0x50, 0x50, 0x54, 0x50, 0x70,
+		0xa8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf0, 0x50, 0x50, 0x54, 0x50, 0x70,
+	}
+	avx2DecBits = [32]uint8{
+		0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	}
+	avx2DecPack = [32]int8{
+		2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -128, -128, -128, -128,
+		2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -128, -128, -128, -128,
+	}
+	avx2DecPerm = [8]uint32{0, 1, 2, 4, 5, 6, 3, 7}
+)
+
+func buildVBMIDecLUT(alpha *[64]uint8) ([64]uint8, [64]uint8) {
+	var l0, l1 [64]uint8
+	for i := range l0 {
+		l0[i] = 0x80
+		l1[i] = 0x80
+	}
+	for i, c := range alpha {
+		if c < 64 {
+			l0[c] = uint8(i)
+		} else {
+			l1[c-64] = uint8(i)
+		}
+	}
+	return l0, l1
+}
+
+func buildScalarDecTab(alpha *[64]uint8) [256]uint8 {
+	var t [256]uint8
+	for i := range t {
+		t[i] = 0xff
+	}
+	for i, c := range alpha {
+		t[c] = uint8(i)
+	}
+	return t
+}
+
+func encode(out *[]byte, src []byte, mode int) {
+	n := len(src)
+	if n == 0 {
+		return
+	}
+	need := Encoding(mode &^ archFlags).EncodedLen(n)
+	dst := *out
+	start := len(dst)
+	dst = dst[:start+need]
+	buf := dst[start:]
+	url := (mode & _MODE_URL) != 0
+	raw := (mode & _MODE_RAW) != 0
+
+	if hasAVX512VBMI {
+		encodeAVX512VBMI(buf, src, url, raw)
+	} else if hasAVX2 {
+		encodeAVX2(buf, src, url, raw)
+	} else {
+		encodeScalar(buf, src, url, raw)
+	}
+	*out = dst
+}
+
+func encodeScalar(dst, src []byte, url, raw bool) {
+	alpha := &simdAlphabetStd
+	if url {
+		alpha = &simdAlphabetURL
+	}
+	si, di := 0, 0
+	n := len(src)
+	for si+3 <= n {
+		val := uint32(src[si])<<16 | uint32(src[si+1])<<8 | uint32(src[si+2])
+		dst[di+0] = alpha[(val>>18)&0x3f]
+		dst[di+1] = alpha[(val>>12)&0x3f]
+		dst[di+2] = alpha[(val>>6)&0x3f]
+		dst[di+3] = alpha[val&0x3f]
+		si += 3
+		di += 4
+	}
+	switch n - si {
+	case 1:
+		val := uint32(src[si]) << 16
+		dst[di+0] = alpha[(val>>18)&0x3f]
+		dst[di+1] = alpha[(val>>12)&0x3f]
+		if !raw {
+			dst[di+2] = '='
+			dst[di+3] = '='
+		}
+	case 2:
+		val := uint32(src[si])<<16 | uint32(src[si+1])<<8
+		dst[di+0] = alpha[(val>>18)&0x3f]
+		dst[di+1] = alpha[(val>>12)&0x3f]
+		dst[di+2] = alpha[(val>>6)&0x3f]
+		if !raw {
+			dst[di+3] = '='
+		}
+	}
+}
+
+func encodeAVX512VBMI(dst, src []byte, url, raw bool) {
+	n := len(src)
+	if n < 64 {
+		encodeScalar(dst, src, url, raw)
+		return
+	}
+	alpha := &simdAlphabetStd
+	if url {
+		alpha = &simdAlphabetURL
+	}
+	shufIdx := archsimd.LoadUint8x64Array(&vbmiEncShuf)
+	lut := archsimd.LoadUint8x64Array(alpha)
+	mask0 := archsimd.BroadcastUint32x16(0x0FC0FC00)
+	mul0 := archsimd.BroadcastUint32x16(0x04000040).AsUint16x32()
+	mask1 := archsimd.BroadcastUint32x16(0x003F03F0)
+	mul1 := archsimd.BroadcastUint32x16(0x01000010).AsUint16x32()
+
+	sp := unsafe.Pointer(&src[0])
+	dp := unsafe.Pointer(&dst[0])
+	si, di := 0, 0
+
+	// 2x unrolled: 96 input bytes -> 128 output bytes per iteration.
+	for si+112 <= n {
+		in0 := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si)))
+		in1 := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si+48)))
+		sh0 := in0.Permute(shufIdx)
+		sh1 := in1.Permute(shufIdx)
+		t00 := sh0.AsUint32x16().And(mask0).AsUint16x32().MulHigh(mul0)
+		t01 := sh0.AsUint32x16().And(mask1).AsUint16x32().Mul(mul1)
+		t10 := sh1.AsUint32x16().And(mask0).AsUint16x32().MulHigh(mul0)
+		t11 := sh1.AsUint32x16().And(mask1).AsUint16x32().Mul(mul1)
+		lut.Permute(t00.Or(t01).AsUint8x64()).StoreArray((*[64]uint8)(unsafe.Add(dp, di)))
+		lut.Permute(t10.Or(t11).AsUint8x64()).StoreArray((*[64]uint8)(unsafe.Add(dp, di+64)))
+		si += 96
+		di += 128
+	}
+	for si+64 <= n {
+		in := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si)))
+		sh := in.Permute(shufIdx)
+		t0 := sh.AsUint32x16().And(mask0).AsUint16x32().MulHigh(mul0)
+		t1 := sh.AsUint32x16().And(mask1).AsUint16x32().Mul(mul1)
+		lut.Permute(t0.Or(t1).AsUint8x64()).StoreArray((*[64]uint8)(unsafe.Add(dp, di)))
+		si += 48
+		di += 64
+	}
+	if si < n {
+		encodeScalar(dst[di:], src[si:], url, raw)
+	}
+}
+
+func encodeAVX2(dst, src []byte, url, raw bool) {
+	n := len(src)
+	if n < 36 {
+		encodeScalar(dst, src, url, raw)
+		return
+	}
+	lutArr := &avx2EncLUTStd
+	if url {
+		lutArr = &avx2EncLUTURL
+	}
+	shuf4 := archsimd.LoadInt8x32Array(&avx2EncShuf4)
+	lut := archsimd.LoadUint8x32Array(lutArr)
+	mask0 := archsimd.BroadcastUint32x8(0x0FC0FC00)
+	mul0 := archsimd.BroadcastUint32x8(0x04000040).AsUint16x16()
+	mask1 := archsimd.BroadcastUint32x8(0x003F03F0)
+	mul1 := archsimd.BroadcastUint32x8(0x01000010).AsUint16x16()
+	c51 := archsimd.BroadcastUint8x32(51)
+	c26 := archsimd.BroadcastUint8x32(26)
+	c13 := archsimd.BroadcastUint8x32(13)
+
+	// Encode first 6 bytes so si >= 4 for overlapping (si-4) 32-byte loads.
+	encodeScalar(dst[0:8], src[0:6], url, raw)
+	sp := unsafe.Pointer(&src[0])
+	dp := unsafe.Pointer(&dst[0])
+	si, di := 6, 8
+
+	for si+52 <= n {
+		in0 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(sp, si-4)))
+		in1 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(sp, si+20)))
+		sh0 := in0.PermuteOrZeroGrouped(shuf4)
+		sh1 := in1.PermuteOrZeroGrouped(shuf4)
+		idx0 := sh0.AsUint32x8().And(mask0).AsUint16x16().MulHigh(mul0).Or(sh0.AsUint32x8().And(mask1).AsUint16x16().Mul(mul1)).AsUint8x32()
+		idx1 := sh1.AsUint32x8().And(mask0).AsUint16x16().MulHigh(mul0).Or(sh1.AsUint32x8().And(mask1).AsUint16x16().Mul(mul1)).AsUint8x32()
+		res0 := idx0.SubSaturated(c51).Add(c13.Masked(idx0.Less(c26)))
+		res1 := idx1.SubSaturated(c51).Add(c13.Masked(idx1.Less(c26)))
+		idx0.Add(lut.PermuteOrZeroGrouped(res0.AsInt8x32())).StoreArray((*[32]uint8)(unsafe.Add(dp, di)))
+		idx1.Add(lut.PermuteOrZeroGrouped(res1.AsInt8x32())).StoreArray((*[32]uint8)(unsafe.Add(dp, di+32)))
+		si += 48
+		di += 64
+	}
+	for si+28 <= n {
+		in := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(sp, si-4)))
+		sh := in.PermuteOrZeroGrouped(shuf4)
+		idx := sh.AsUint32x8().And(mask0).AsUint16x16().MulHigh(mul0).Or(sh.AsUint32x8().And(mask1).AsUint16x16().Mul(mul1)).AsUint8x32()
+		res := idx.SubSaturated(c51).Add(c13.Masked(idx.Less(c26)))
+		idx.Add(lut.PermuteOrZeroGrouped(res.AsInt8x32())).StoreArray((*[32]uint8)(unsafe.Add(dp, di)))
+		si += 24
+		di += 32
+	}
+	if si < n {
+		encodeScalar(dst[di:], src[si:], url, raw)
+	}
+}
+
+func decode(out *[]byte, src []byte, mode int) (int, error) {
+	if len(src) == 0 {
+		return 0, nil
+	}
+	dst := *out
+	start := len(dst)
+	buf := dst[start:cap(dst)]
+
+	var n int
+	var err error
+	if hasAVX512VBMI {
+		n, err = decodeAVX512VBMI(buf, src, mode)
+	} else if hasAVX2 {
+		n, err = decodeAVX2(buf, src, mode)
+	} else {
+		n, err = decodeScalar(buf, src, mode)
+	}
+	if err != nil {
+		return 0, err
+	}
+	*out = dst[:start+n]
+	return n, nil
+}
+
+func decodeAVX512VBMI(dst, src []byte, mode int) (int, error) {
+	n := len(src)
+	dn := len(dst)
+	if n < 64 || dn < 64 {
+		return decodeScalar(dst, src, mode)
+	}
+	l0Arr, l1Arr := &vbmiDecLUT0Std, &vbmiDecLUT1Std
+	tab := &scalarDecTabStd
+	if (mode & _MODE_URL) != 0 {
+		l0Arr, l1Arr = &vbmiDecLUT0URL, &vbmiDecLUT1URL
+		tab = &scalarDecTabURL
+	}
+	lut0 := archsimd.LoadUint8x64Array(l0Arr)
+	lut1 := archsimd.LoadUint8x64Array(l1Arr)
+	packIdx := archsimd.LoadUint8x64Array(&vbmiDecPack)
+	madd1 := archsimd.BroadcastUint32x16(0x01400140).AsInt8x64()
+	madd2 := archsimd.BroadcastUint32x16(0x00011000).AsInt16x32()
+	zero := archsimd.BroadcastInt8x64(0)
+
+	sp := unsafe.Pointer(&src[0])
+	dp := unsafe.Pointer(&dst[0])
+	si, di := 0, 0
+
+	for {
+		// 2x unrolled hot loop: 128 input bytes -> 96 output bytes.
+		for si+128 <= n && di+112 <= dn {
+			in0 := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si)))
+			in1 := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si+64)))
+			v0 := lut0.ConcatPermute(lut1, in0)
+			v1 := lut0.ConcatPermute(lut1, in1)
+			if v0.Or(in0).Or(v1.Or(in1)).AsInt8x64().Less(zero).ToBits() != 0 {
+				break
+			}
+			p0 := v0.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x64().Permute(packIdx)
+			p1 := v1.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x64().Permute(packIdx)
+			p0.StoreArray((*[64]uint8)(unsafe.Add(dp, di)))
+			p1.StoreArray((*[64]uint8)(unsafe.Add(dp, di+48)))
+			si += 128
+			di += 96
+		}
+		// Single 64B vector step: also handles the 64B chunk that caused a 2x break.
+		hitSpecial := false
+		for si+64 <= n && di+64 <= dn {
+			in := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si)))
+			v := lut0.ConcatPermute(lut1, in)
+			if v.Or(in).AsInt8x64().Less(zero).ToBits() != 0 {
+				hitSpecial = true
+				break
+			}
+			p := v.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x64().Permute(packIdx)
+			p.StoreArray((*[64]uint8)(unsafe.Add(dp, di)))
+			si += 64
+			di += 48
+		}
+		if !hitSpecial {
+			break
+		}
+		// Consume one 4-char block (skipping \r/\n/JSON escapes or handling '=' padding),
+		// then resume the SIMD loop if more data remains.
+		var err error
+		si, di, err = decodeBlockScalar(dst, src, si, di, tab, mode)
+		if err != nil {
+			return 0, err
+		}
+		if si >= n {
+			return di, nil
+		}
+	}
+
+	return decodeScalarFrom(dst, src, si, di, tab, mode)
+}
+
+func decodeAVX2(dst, src []byte, mode int) (int, error) {
+	n := len(src)
+	dn := len(dst)
+	if n < 32 || dn < 32 {
+		return decodeScalar(dst, src, mode)
+	}
+	stArr, mtArr := &avx2DecShiftStd, &avx2DecMaskStd
+	etVal, rtVal := uint8(0x2f), uint8(0x10)
+	tab := &scalarDecTabStd
+	if (mode & _MODE_URL) != 0 {
+		stArr, mtArr = &avx2DecShiftURL, &avx2DecMaskURL
+		etVal, rtVal = uint8(0x5f), uint8(0xe0)
+		tab = &scalarDecTabURL
+	}
+	st := archsimd.LoadUint8x32Array(stArr)
+	mt := archsimd.LoadUint8x32Array(mtArr)
+	bt := archsimd.LoadUint8x32Array(&avx2DecBits)
+	pt := archsimd.LoadInt8x32Array(&avx2DecPack)
+	perm := archsimd.LoadUint32x8Array(&avx2DecPerm)
+	et := archsimd.BroadcastUint8x32(etVal)
+	rt := archsimd.BroadcastUint8x32(rtVal)
+	c0f := archsimd.BroadcastUint8x32(0x0f)
+	c3f := archsimd.BroadcastUint8x32(0x3f)
+	zero := archsimd.BroadcastUint8x32(0)
+	madd1 := archsimd.BroadcastUint32x8(0x01400140).AsInt8x32()
+	madd2 := archsimd.BroadcastUint32x8(0x00011000).AsInt16x16()
+
+	sp := unsafe.Pointer(&src[0])
+	dp := unsafe.Pointer(&dst[0])
+	si, di := 0, 0
+
+	for {
+		for si+64 <= n && di+56 <= dn {
+			v0 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(sp, si)))
+			v1 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(sp, si+32)))
+			vl0 := v0.And(c0f)
+			vh0 := v0.AsUint32x8().ShiftAllRight(4).AsUint8x32().And(c0f)
+			vl1 := v1.And(c0f)
+			vh1 := v1.AsUint32x8().ShiftAllRight(4).AsUint8x32().And(c0f)
+			e0 := mt.PermuteOrZeroGrouped(vl0.AsInt8x32()).And(bt.PermuteOrZeroGrouped(vh0.AsInt8x32())).Equal(zero)
+			e1 := mt.PermuteOrZeroGrouped(vl1.AsInt8x32()).And(bt.PermuteOrZeroGrouped(vh1.AsInt8x32())).Equal(zero)
+			if e0.Or(e1).ToBits() != 0 {
+				break
+			}
+			sv0 := rt.Merge(st.PermuteOrZeroGrouped(vh0.AsInt8x32()), v0.Equal(et))
+			sv1 := rt.Merge(st.PermuteOrZeroGrouped(vh1.AsInt8x32()), v1.Equal(et))
+			r0 := v0.Add(sv0).And(c3f).DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x32().PermuteOrZeroGrouped(pt).AsUint32x8().Permute(perm).AsUint8x32()
+			r1 := v1.Add(sv1).And(c3f).DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x32().PermuteOrZeroGrouped(pt).AsUint32x8().Permute(perm).AsUint8x32()
+			r0.StoreArray((*[32]uint8)(unsafe.Add(dp, di)))
+			r1.StoreArray((*[32]uint8)(unsafe.Add(dp, di+24)))
+			si += 64
+			di += 48
+		}
+		hitSpecial := false
+		for si+32 <= n && di+32 <= dn {
+			v0 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(sp, si)))
+			vl := v0.And(c0f)
+			vh := v0.AsUint32x8().ShiftAllRight(4).AsUint8x32().And(c0f)
+			if mt.PermuteOrZeroGrouped(vl.AsInt8x32()).And(bt.PermuteOrZeroGrouped(vh.AsInt8x32())).Equal(zero).ToBits() != 0 {
+				hitSpecial = true
+				break
+			}
+			sv := rt.Merge(st.PermuteOrZeroGrouped(vh.AsInt8x32()), v0.Equal(et))
+			r := v0.Add(sv).And(c3f).DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x32().PermuteOrZeroGrouped(pt).AsUint32x8().Permute(perm).AsUint8x32()
+			r.StoreArray((*[32]uint8)(unsafe.Add(dp, di)))
+			si += 32
+			di += 24
+		}
+		if !hitSpecial {
+			break
+		}
+		var err error
+		si, di, err = decodeBlockScalar(dst, src, si, di, tab, mode)
+		if err != nil {
+			return 0, err
+		}
+		if si >= n {
+			return di, nil
+		}
+	}
+
+	return decodeScalarFrom(dst, src, si, di, tab, mode)
+}
+
+func decodeScalar(dst, src []byte, mode int) (int, error) {
+	tab := &scalarDecTabStd
+	if (mode & _MODE_URL) != 0 {
+		tab = &scalarDecTabURL
+	}
+	return decodeScalarFrom(dst, src, 0, 0, tab, mode)
+}
+
+func decodeScalarFrom(dst, src []byte, si, di int, tab *[256]uint8, mode int) (int, error) {
+	n := len(src)
+	dn := len(dst)
+	for si+4 <= n && di+3 <= dn {
+		v0 := tab[src[si]]
+		v1 := tab[src[si+1]]
+		v2 := tab[src[si+2]]
+		v3 := tab[src[si+3]]
+		if (v0 | v1 | v2 | v3) == 0xff {
+			var err error
+			si, di, err = decodeBlockScalar(dst, src, si, di, tab, mode)
+			if err != nil {
+				return 0, err
+			}
+			continue
+		}
+		val := uint32(v0)<<18 | uint32(v1)<<12 | uint32(v2)<<6 | uint32(v3)
+		dst[di+0] = byte(val >> 16)
+		dst[di+1] = byte(val >> 8)
+		dst[di+2] = byte(val)
+		si += 4
+		di += 3
+	}
+	for si < n {
+		var err error
+		si, di, err = decodeBlockScalar(dst, src, si, di, tab, mode)
+		if err != nil {
+			return 0, err
+		}
+	}
+	return di, nil
+}
+
+func unescapeJSONChar(src []byte, pos int) (byte, int) {
+	if pos >= len(src) {
+		return 0xff, pos
+	}
+	switch src[pos] {
+	case 'r':
+		return '\r', pos + 1
+	case 'n':
+		return '\n', pos + 1
+	case '/':
+		return '/', pos + 1
+	case 'u':
+		if pos+5 <= len(src) {
+			var v uint16
+			ok := true
+			for i := 1; i <= 4; i++ {
+				c := src[pos+i]
+				var d uint16
+				switch {
+				case c >= '0' && c <= '9':
+					d = uint16(c - '0')
+				case c >= 'a' && c <= 'f':
+					d = uint16(c - 'a' + 10)
+				case c >= 'A' && c <= 'F':
+					d = uint16(c - 'A' + 10)
+				default:
+					ok = false
+				}
+				v = (v << 4) | d
+			}
+			if ok && v < 0x80 {
+				return byte(v), pos + 5
+			}
+		}
+		return 0xff, pos + 1
+	default:
+		return 0xff, pos + 1
+	}
+}
+
+// decodeBlockScalar mirrors native/native.h:decode_block exactly (RFC 4648 padding,
+// CRLF skipping, JSON escape subset, and strict output bounds).
+func decodeBlockScalar(dst, src []byte, si, di int, tab *[256]uint8, mode int) (int, int, error) {
+	n := len(src)
+	isRaw := (mode & _MODE_RAW) != 0
+	isJSON := (mode & _MODE_JSON) != 0
+	var v0 uint32
+	nb := 0
+	pad := 0
+
+	for si < n && nb < 4 {
+		ch := src[si]
+		si++
+		if ch == '\\' && isJSON {
+			ch, si = unescapeJSONChar(src, si)
+		}
+		if ch == '\r' || ch == '\n' {
+			continue
+		}
+		id := tab[ch]
+		if id == 0xff {
+			if isRaw || ch != '=' || nb < 2 {
+				return 0, 0, base64.CorruptInputError(si - 1)
+			}
+			pad++
+			for si < n {
+				ch = src[si]
+				si++
+				if ch == '\\' && isJSON {
+					ch, si = unescapeJSONChar(src, si)
+				}
+				if ch == '\r' || ch == '\n' {
+					continue
+				}
+				if ch != '=' {
+					return 0, 0, base64.CorruptInputError(si - 1)
+				}
+				pad++
+				if pad+nb > 4 {
+					return 0, 0, base64.CorruptInputError(si - 1)
+				}
+			}
+			if pad+nb != 4 {
+				return 0, 0, base64.CorruptInputError(n)
+			}
+			goto emit
+		}
+		v0 = (v0 << 6) | uint32(id)
+		nb++
+	}
+
+	if nb == 0 {
+		return si, di, nil
+	}
+	if si >= n && nb != 4 {
+		if !isRaw || nb == 1 {
+			return 0, 0, base64.CorruptInputError(n)
+		}
+	}
+
+emit:
+	need := nb - 1
+	if len(dst)-di < need {
+		return 0, 0, base64.CorruptInputError(n)
+	}
+	v0 <<= 6 * (4 - nb)
+	switch nb {
+	case 4:
+		dst[di+2] = byte(v0)
+		fallthrough
+	case 3:
+		dst[di+1] = byte(v0 >> 8)
+		fallthrough
+	case 2:
+		dst[di+0] = byte(v0 >> 16)
+	}
+	return si, di + need, nil
+}
