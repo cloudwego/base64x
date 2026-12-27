@@ -1,6 +1,8 @@
 //go:build (!go1.27 || !goexperiment.simd) && amd64 && !noasm && !appengine
 // +build !go1.27 !goexperiment.simd
-// +build amd64,!noasm,!appengine
+// +build amd64
+// +build !noasm
+// +build !appengine
 
 /*
  * Copyright 2025 CloudWeGo Authors

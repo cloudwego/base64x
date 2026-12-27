@@ -28,9 +28,14 @@ import (
 // github.com/bytedance/sonic/loader.
 //
 // Runtime dispatch order on amd64:
-//   1. AVX-512VBMI (VPERMB / VPERMI2B, 2x unrolled: 96B->128B encode, 128B->96B decode)
-//   2. AVX2        (VPSHUFB / VPMADDUBSW / VPMADDWD, 2x unrolled: 48B->64B encode, 64B->48B decode)
+//   1. AVX-512VBMI (VPERMB / VPERMI2B, 4x unrolled: 192B->256B encode, 256B->192B decode)
+//   2. AVX2        (VPSHUFB / VPMADDUBSW / VPMADDWD, 4x unrolled: 96B->128B encode, 128B->96B decode)
 //   3. Scalar      (RFC 4648 + CRLF + JSON escape block decoder)
+//
+// Aliasing contract:
+//   - Decode supports in-place decoding (dst and src starting at the same address)
+//     because 4-to-3 compression never writes ahead of unread input.
+//   - Encode requires non-overlapping dst and src buffers.
 
 var (
 	hasAVX512VBMI = archsimd.X86.AVX512VBMI()
@@ -257,9 +262,12 @@ func encodeAVX512VBMI(dst, src []byte, url, raw bool) {
 		si += 48
 		di += 64
 	}
-	// Masked 48B chunk when 48 <= n-si < 64.
+	// Safe 48B chunk when 48 <= n-si < 64: copy into stack [64]byte so we never
+	// perform an unmasked 64-byte load past len(src) (avoids page-fault at page end).
 	if n-si >= 48 {
-		in, _ := archsimd.LoadUint8x64Part(src[si:])
+		var tmp [64]byte
+		copy(tmp[:48], src[si:si+48])
+		in := archsimd.LoadUint8x64Array(&tmp)
 		sh := in.Permute(shufIdx)
 		t := sh.AsUint32x16().And(mask0).AsUint16x32().MulHigh(mul0).Or(sh.AsUint32x16().And(mask1).AsUint16x32().Mul(mul1)).AsUint8x64()
 		lut.Permute(t).StoreArray((*[64]uint8)(unsafe.Add(dp, di)))
@@ -271,7 +279,9 @@ func encodeAVX512VBMI(dst, src []byte, url, raw bool) {
 		triples := rem / 3
 		inBytes := triples * 3
 		outBytes := triples * 4
-		in, _ := archsimd.LoadUint8x64Part(src[si : si+inBytes])
+		var tmp [64]byte
+		copy(tmp[:inBytes], src[si:si+inBytes])
+		in := archsimd.LoadUint8x64Array(&tmp)
 		sh := in.Permute(shufIdx)
 		t := sh.AsUint32x16().And(mask0).AsUint16x32().MulHigh(mul0).Or(sh.AsUint32x16().And(mask1).AsUint16x32().Mul(mul1)).AsUint8x64()
 		lut.Permute(t).StorePart(dst[di : di+outBytes])
@@ -354,7 +364,12 @@ func decode(out *[]byte, src []byte, mode int) (int, error) {
 	}
 	dst := *out
 	start := len(dst)
-	buf := dst[start:cap(dst)]
+	need := Encoding(mode).DecodedLen(len(src))
+	avail := cap(dst) - start
+	if avail > need {
+		avail = need
+	}
+	buf := dst[start : start+avail : start+avail]
 
 	var n int
 	var err error
@@ -474,7 +489,9 @@ func decodeAVX512VBMI(dst, src []byte, mode int) (int, error) {
 			inBytes := blocks * 4
 			outBytes := blocks * 3
 			if di+outBytes <= dn {
-				in, _ := archsimd.LoadUint8x64Part(src[si : si+inBytes])
+				var tmp [64]byte
+				copy(tmp[:inBytes], src[si:si+inBytes])
+				in := archsimd.LoadUint8x64Array(&tmp)
 				v := lut0.ConcatPermute(lut1, in)
 				m := archsimd.Mask8x64FromBits((uint64(1) << uint(inBytes)) - 1)
 				if v.Or(in).AsInt8x64().Less(zero).And(m).ToBits() == 0 {
@@ -674,8 +691,11 @@ func unescapeJSONChar(src []byte, pos int) (byte, int) {
 	}
 }
 
-// decodeBlockScalar mirrors native/native.h:decode_block exactly (RFC 4648 padding,
-// CRLF skipping, JSON escape subset, and strict output bounds).
+// decodeBlockScalar decodes a single 4-character RFC 4648 base64 block with
+// CRLF skipping, JSON escape subset (\r, \n, \/, \uXXXX), strict padding
+// validation (pad+nb == 4), and per-write output bounds checks.
+// Note: Unlike legacy native/native.h, short padded tails (e.g. "AA=") are
+// rejected and CorruptInputError reports the exact offending byte offset.
 func decodeBlockScalar(dst, src []byte, si, di int, tab *[256]uint8, mode int) (int, int, error) {
 	n := len(src)
 	isRaw := (mode & _MODE_RAW) != 0
