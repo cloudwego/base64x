@@ -188,10 +188,13 @@ func TestSIMDAllTiersAndEncodings(t *testing.T) {
 			for _, badJSON := range []string{
 				`QUJD/w\u003d`,  // short padded tail via \u003d
 				`QUJD\`,         // trailing backslash
-				`QUJD\u00`,      // truncated \uXXXX
+				`QUJD\u00`,      // truncated \u00
 				`QUJD\u00GG`,    // invalid hex
 				`QUJD\u0080AAA`, // non-ASCII \uXXXX
 				`QUJD\x41AAA`,   // unsupported escape
+				"QU\nJD",        // raw unescaped LF forbidden in RFC 8259 JSON string
+				"QU\rJD",        // raw unescaped CR forbidden in RFC 8259 JSON string
+				"QUJD/w==\n",    // raw unescaped LF after padding in JSON string
 			} {
 				if ret, err := JSONStdEncoding.DecodeString(badJSON); err == nil || ret != nil {
 					t.Fatalf("%s JSONStdEncoding accepted invalid %q", tr.name, badJSON)

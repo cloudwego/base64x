@@ -180,6 +180,9 @@ func decodeBlockScalar(dst, src []byte, si, di int, tab *[256]uint8, mode int) (
 	for si < n && nb < 4 {
 		ch := src[si]
 		si++
+		if isJSON && (ch == '\r' || ch == '\n') {
+			return 0, 0, base64.CorruptInputError(si - 1)
+		}
 		if ch == '\\' && isJSON {
 			ch, si = unescapeJSONChar(src, si)
 		}
@@ -195,6 +198,9 @@ func decodeBlockScalar(dst, src []byte, si, di int, tab *[256]uint8, mode int) (
 			for si < n {
 				ch = src[si]
 				si++
+				if isJSON && (ch == '\r' || ch == '\n') {
+					return 0, 0, base64.CorruptInputError(si - 1)
+				}
 				if ch == '\\' && isJSON {
 					ch, si = unescapeJSONChar(src, si)
 				}

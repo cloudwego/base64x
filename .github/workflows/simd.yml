@@ -26,8 +26,13 @@ jobs:
           deps=$(go list -f '{{join .Deps "\n"}}' .)
           echo "$deps" | grep -q "sonic/loader" && { echo "ERROR: sonic/loader should not be imported on Go 1.28 default build"; exit 1; } || true
 
-      - name: Unit & Guard-Page Tests (default Go 1.28, require AVX-512VBMI + AVX2)
-        run: BASE64X_REQUIRE_SIMD_TIER=avx512vbmi go test -count=1 -v -run 'TestSIMD' .
+      - name: Unit & Guard-Page Tests (default Go 1.28)
+        run: |
+          if grep -qw avx512vbmi /proc/cpuinfo; then
+            BASE64X_REQUIRE_SIMD_TIER=avx512vbmi go test -count=1 -v -run 'TestSIMD' .
+          else
+            BASE64X_REQUIRE_SIMD_TIER=avx2 go test -count=1 -v -run 'TestSIMD' .
+          fi
 
       - name: Full Test Suite (-race, default Go 1.28)
         run: go test -race -count=1 ./...
@@ -51,7 +56,10 @@ jobs:
       - name: Verify default Go 1.28 ARM64 NEON build has ZERO sonic/loader dependency
         run: |
           go version
-          go list -f 'GoFiles={{.GoFiles}}' .
+          files=$(go list -f '{{join .GoFiles " "}}' .)
+          echo "GoFiles=$files"
+          echo "$files" | grep -q "base64x_simd_arm64.go" || { echo "ERROR: base64x_simd_arm64.go not selected"; exit 1; }
+          echo "$files" | grep -q "base64x_simd_common.go" || { echo "ERROR: base64x_simd_common.go not selected"; exit 1; }
           deps=$(go list -f '{{join .Deps "\n"}}' .)
           echo "$deps" | grep -q "sonic/loader" && { echo "ERROR: sonic/loader should not be imported on Go 1.28 arm64"; exit 1; } || true
 

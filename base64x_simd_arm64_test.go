@@ -128,11 +128,12 @@ func TestSIMDNEONAllTiersAndEncodings(t *testing.T) {
 				}
 			}
 
-			// Short padded tails & JSON escapes.
+			// Short padded tails & JSON escapes (including raw unescaped CR/LF rejection).
 			for _, bad := range []string{
 				"AB=", "QUJD/w=", "QUJD/w=\n", "QQ=\n",
 				strings.Repeat("QUJD", 16) + "/w=",
 				`QUJD/w\u003d`, `QUJD\`, `QUJD\u00`, `QUJD\u00GG`, `QUJD\u0080AAA`,
+				"QU\nJD", "QU\rJD", "QUJD/w==\n",
 			} {
 				if ret, err := JSONStdEncoding.DecodeString(bad); err == nil || ret != nil {
 					t.Fatalf("%s JSONStdEncoding accepted %q", tr.name, bad)

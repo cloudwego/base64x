@@ -711,12 +711,30 @@ def verify_source(src: str, sha: str = "", commit: str = "", base64x_src: str | 
         pm0 = extract_hex_const(arm64_src, r"pMask0\s*:=\s*archsimd\.BroadcastUint32x4\((0x[0-9a-fA-F]+)\)", "neon_pMask0")
         pm1 = extract_hex_const(arm64_src, r"pMask1\s*:=\s*archsimd\.BroadcastUint32x4\((0x[0-9a-fA-F]+)\)", "neon_pMask1")
         pm2 = extract_hex_const(arm64_src, r"pMask2\s*:=\s*archsimd\.BroadcastUint32x4\((0x[0-9a-fA-F]+)\)", "neon_pMask2")
+        # Extract NEON encode masks/mul, decode etVal/deltaVal, and pack shift immediates directly from source
+        n_m0lo = extract_hex_const(arm64_src, r"mask0Lo\s*:=\s*archsimd\.BroadcastUint32x4\((0x[0-9a-fA-F]+)\)", "neon_mask0Lo")
+        n_m0hi = extract_hex_const(arm64_src, r"mask0Hi\s*:=\s*archsimd\.BroadcastUint32x4\((0x[0-9a-fA-F]+)\)", "neon_mask0Hi")
+        n_m1 = extract_hex_const(arm64_src, r"mask1\s*:=\s*archsimd\.BroadcastUint32x4\((0x[0-9a-fA-F]+)\)", "neon_mask1")
+        n_mul1 = extract_hex_const(arm64_src, r"mul1\s*:=\s*archsimd\.BroadcastUint32x4\((0x[0-9a-fA-F]+)\)", "neon_mul1")
+        require(n_m0lo == avx2_mask0_lo and n_m0hi == avx2_mask0_hi and n_m1 == avx2_mask1 and n_mul1 == avx2_mul1,
+                "NEON encode masks/mul1 diverged from verified AVX2 constants")
+        m_n_std_et = re.search(r"etVal,\s*deltaVal\s*:=\s*uint8\((0x[0-9a-fA-F]+)\),\s*uint8\((0x[0-9a-fA-F]+)\)", arm64_src)
+        m_n_url_et = re.search(r"etVal,\s*deltaVal\s*=\s*uint8\((0x[0-9a-fA-F]+)\),\s*uint8\((0x[0-9a-fA-F]+)\)", arm64_src)
+        require(m_n_std_et is not None and m_n_url_et is not None, "Could not extract NEON etVal/deltaVal")
+        require(int(m_n_std_et.group(1), 16) == std_et and int(m_n_std_et.group(2), 16) == std_delta, "NEON Std etVal/deltaVal diverged")
+        require(int(m_n_url_et.group(1), 16) == url_et and int(m_n_url_et.group(2), 16) == url_delta, "NEON URL etVal/deltaVal diverged")
+        m_nsh = re.search(
+            r"And\(pMask0\)\.ShiftAllLeft\((\d+)\)\.Or\(.*?And\(pMask1\)\.ShiftAllLeft\((\d+)\)\)\.Or\(.*?And\(pMask2\)\.ShiftAllRight\((\d+)\)\)\.Or\(.*?ShiftAllRight\((\d+)\)",
+            arm64_src,
+        )
+        require(m_nsh is not None, "Could not extract NEON shift+OR pack immediates")
+        sh_l0, sh_l1, sh_r2, sh_r3 = (int(m_nsh.group(k)) for k in (1, 2, 3, 4))
         s32_in = z.Concat(v3, v2, v1, v0)
         dw_neon = (
-            ((s32_in & z.BitVecVal(pm0, 32)) << 18)
-            | ((s32_in & z.BitVecVal(pm1, 32)) << 4)
-            | z.LShR(s32_in & z.BitVecVal(pm2, 32), 10)
-            | z.LShR(s32_in, 24)
+            ((s32_in & z.BitVecVal(pm0, 32)) << sh_l0)
+            | ((s32_in & z.BitVecVal(pm1, 32)) << sh_l1)
+            | z.LShR(s32_in & z.BitVecVal(pm2, 32), sh_r2)
+            | z.LShR(s32_in, sh_r3)
         )
         s = z.Solver()
         s.add(
