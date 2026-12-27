@@ -124,7 +124,7 @@ func TestSIMDGuardPageMemorySafety(t *testing.T) {
 
 					// Place encoded bytes flush against trailing & leading guard pages, decoded dst flush against trailing guard page.
 					encSrc := rwSrc[pageSize-encLen : pageSize : pageSize]
-					copy(encSrc, encDst)
+					copy(encSrc, wantEnc)
 					decLen := enc.e.DecodedLen(encLen)
 					decDst := dstMem[pageSize-decLen : pageSize : pageSize]
 					n, err := enc.e.Decode(decDst, encSrc)
@@ -132,7 +132,7 @@ func TestSIMDGuardPageMemorySafety(t *testing.T) {
 						t.Fatalf("%s/%s sz=%d guard-page decode mismatch: n=%d err=%v", tr.name, enc.name, sz, n, err)
 					}
 					encSrcLow := rwSrc[0:encLen:encLen]
-					copy(encSrcLow, encDst)
+					copy(encSrcLow, wantEnc)
 					n, err = enc.e.Decode(decDst, encSrcLow)
 					if err != nil || n != sz || !bytes.Equal(decDst[:n], raw) {
 						t.Fatalf("%s/%s sz=%d leading guard-page decode mismatch: n=%d err=%v", tr.name, enc.name, sz, n, err)
