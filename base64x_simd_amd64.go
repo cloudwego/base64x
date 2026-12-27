@@ -203,7 +203,7 @@ func encodeScalar(dst, src []byte, url, raw bool) {
 
 func encodeAVX512VBMI(dst, src []byte, url, raw bool) {
 	n := len(src)
-	if n < 64 {
+	if n < 12 {
 		encodeScalar(dst, src, url, raw)
 		return
 	}
@@ -222,29 +222,55 @@ func encodeAVX512VBMI(dst, src []byte, url, raw bool) {
 	dp := unsafe.Pointer(&dst[0])
 	si, di := 0, 0
 
-	// 2x unrolled: 96 input bytes -> 128 output bytes per iteration.
-	for si+112 <= n {
+	// 4x unrolled hot loop: 192 input bytes -> 256 output bytes per iteration.
+	for si+208 <= n {
 		in0 := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si)))
 		in1 := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si+48)))
+		in2 := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si+96)))
+		in3 := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si+144)))
 		sh0 := in0.Permute(shufIdx)
 		sh1 := in1.Permute(shufIdx)
-		t00 := sh0.AsUint32x16().And(mask0).AsUint16x32().MulHigh(mul0)
-		t01 := sh0.AsUint32x16().And(mask1).AsUint16x32().Mul(mul1)
-		t10 := sh1.AsUint32x16().And(mask0).AsUint16x32().MulHigh(mul0)
-		t11 := sh1.AsUint32x16().And(mask1).AsUint16x32().Mul(mul1)
-		lut.Permute(t00.Or(t01).AsUint8x64()).StoreArray((*[64]uint8)(unsafe.Add(dp, di)))
-		lut.Permute(t10.Or(t11).AsUint8x64()).StoreArray((*[64]uint8)(unsafe.Add(dp, di+64)))
-		si += 96
-		di += 128
+		sh2 := in2.Permute(shufIdx)
+		sh3 := in3.Permute(shufIdx)
+		t0 := sh0.AsUint32x16().And(mask0).AsUint16x32().MulHigh(mul0).Or(sh0.AsUint32x16().And(mask1).AsUint16x32().Mul(mul1)).AsUint8x64()
+		t1 := sh1.AsUint32x16().And(mask0).AsUint16x32().MulHigh(mul0).Or(sh1.AsUint32x16().And(mask1).AsUint16x32().Mul(mul1)).AsUint8x64()
+		t2 := sh2.AsUint32x16().And(mask0).AsUint16x32().MulHigh(mul0).Or(sh2.AsUint32x16().And(mask1).AsUint16x32().Mul(mul1)).AsUint8x64()
+		t3 := sh3.AsUint32x16().And(mask0).AsUint16x32().MulHigh(mul0).Or(sh3.AsUint32x16().And(mask1).AsUint16x32().Mul(mul1)).AsUint8x64()
+		lut.Permute(t0).StoreArray((*[64]uint8)(unsafe.Add(dp, di)))
+		lut.Permute(t1).StoreArray((*[64]uint8)(unsafe.Add(dp, di+64)))
+		lut.Permute(t2).StoreArray((*[64]uint8)(unsafe.Add(dp, di+128)))
+		lut.Permute(t3).StoreArray((*[64]uint8)(unsafe.Add(dp, di+192)))
+		si += 192
+		di += 256
 	}
 	for si+64 <= n {
 		in := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si)))
 		sh := in.Permute(shufIdx)
-		t0 := sh.AsUint32x16().And(mask0).AsUint16x32().MulHigh(mul0)
-		t1 := sh.AsUint32x16().And(mask1).AsUint16x32().Mul(mul1)
-		lut.Permute(t0.Or(t1).AsUint8x64()).StoreArray((*[64]uint8)(unsafe.Add(dp, di)))
+		t := sh.AsUint32x16().And(mask0).AsUint16x32().MulHigh(mul0).Or(sh.AsUint32x16().And(mask1).AsUint16x32().Mul(mul1)).AsUint8x64()
+		lut.Permute(t).StoreArray((*[64]uint8)(unsafe.Add(dp, di)))
 		si += 48
 		di += 64
+	}
+	// Masked 48B chunk when 48 <= n-si < 64.
+	if n-si >= 48 {
+		in, _ := archsimd.LoadUint8x64Part(src[si:])
+		sh := in.Permute(shufIdx)
+		t := sh.AsUint32x16().And(mask0).AsUint16x32().MulHigh(mul0).Or(sh.AsUint32x16().And(mask1).AsUint16x32().Mul(mul1)).AsUint8x64()
+		lut.Permute(t).StoreArray((*[64]uint8)(unsafe.Add(dp, di)))
+		si += 48
+		di += 64
+	}
+	// Masked vector tail for 12 <= n-si < 48 (4..15 triples -> 16..60 output bytes).
+	if rem := n - si; rem >= 12 {
+		triples := rem / 3
+		inBytes := triples * 3
+		outBytes := triples * 4
+		in, _ := archsimd.LoadUint8x64Part(src[si : si+inBytes])
+		sh := in.Permute(shufIdx)
+		t := sh.AsUint32x16().And(mask0).AsUint16x32().MulHigh(mul0).Or(sh.AsUint32x16().And(mask1).AsUint16x32().Mul(mul1)).AsUint8x64()
+		lut.Permute(t).StorePart(dst[di : di+outBytes])
+		si += inBytes
+		di += outBytes
 	}
 	if si < n {
 		encodeScalar(dst[di:], src[si:], url, raw)
@@ -332,7 +358,7 @@ func decode(out *[]byte, src []byte, mode int) (int, error) {
 func decodeAVX512VBMI(dst, src []byte, mode int) (int, error) {
 	n := len(src)
 	dn := len(dst)
-	if n < 64 || dn < 64 {
+	if n < 16 || dn < 12 {
 		return decodeScalar(dst, src, mode)
 	}
 	l0Arr, l1Arr := &vbmiDecLUT0Std, &vbmiDecLUT1Std
@@ -353,23 +379,33 @@ func decodeAVX512VBMI(dst, src []byte, mode int) (int, error) {
 	si, di := 0, 0
 
 	for {
-		// 2x unrolled hot loop: 128 input bytes -> 96 output bytes.
-		for si+128 <= n && di+112 <= dn {
+		// 4x unrolled hot loop: 256 input bytes -> 192 output bytes.
+		for si+256 <= n && di+208 <= dn {
 			in0 := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si)))
 			in1 := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si+64)))
+			in2 := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si+128)))
+			in3 := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si+192)))
 			v0 := lut0.ConcatPermute(lut1, in0)
 			v1 := lut0.ConcatPermute(lut1, in1)
-			if v0.Or(in0).Or(v1.Or(in1)).AsInt8x64().Less(zero).ToBits() != 0 {
+			v2 := lut0.ConcatPermute(lut1, in2)
+			v3 := lut0.ConcatPermute(lut1, in3)
+			err01 := v0.Or(in0).Or(v1.Or(in1))
+			err23 := v2.Or(in2).Or(v3.Or(in3))
+			if err01.Or(err23).AsInt8x64().Less(zero).ToBits() != 0 {
 				break
 			}
 			p0 := v0.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x64().Permute(packIdx)
 			p1 := v1.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x64().Permute(packIdx)
+			p2 := v2.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x64().Permute(packIdx)
+			p3 := v3.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x64().Permute(packIdx)
 			p0.StoreArray((*[64]uint8)(unsafe.Add(dp, di)))
 			p1.StoreArray((*[64]uint8)(unsafe.Add(dp, di+48)))
-			si += 128
-			di += 96
+			p2.StoreArray((*[64]uint8)(unsafe.Add(dp, di+96)))
+			p3.StoreArray((*[64]uint8)(unsafe.Add(dp, di+144)))
+			si += 256
+			di += 192
 		}
-		// Single 64B vector step: also handles the 64B chunk that caused a 2x break.
+		// Single 64B vector step: also handles the 64B chunk that caused a 4x break.
 		hitSpecial := false
 		for si+64 <= n && di+64 <= dn {
 			in := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si)))
@@ -395,6 +431,42 @@ func decodeAVX512VBMI(dst, src []byte, mode int) (int, error) {
 		}
 		if si >= n {
 			return di, nil
+		}
+	}
+
+	// Masked 64B->48B chunk when 48 <= dn-di < 64.
+	if si+64 <= n && di+48 <= dn {
+		in := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, si)))
+		v := lut0.ConcatPermute(lut1, in)
+		if v.Or(in).AsInt8x64().Less(zero).ToBits() == 0 {
+			p := v.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x64().Permute(packIdx)
+			p.StorePart(dst[di : di+48])
+			si += 64
+			di += 48
+		}
+	}
+
+	// Masked vector tail for 16 <= n-si < 64 (exclude final 4-byte padded block if '=' present).
+	if rem := n - si; rem >= 16 && rem < 64 {
+		eff := rem
+		if src[n-1] == '=' {
+			eff -= 4
+		}
+		blocks := eff / 4
+		if blocks >= 3 {
+			inBytes := blocks * 4
+			outBytes := blocks * 3
+			if di+outBytes <= dn {
+				in, _ := archsimd.LoadUint8x64Part(src[si : si+inBytes])
+				v := lut0.ConcatPermute(lut1, in)
+				m := archsimd.Mask8x64FromBits((uint64(1) << uint(inBytes)) - 1)
+				if v.Or(in).AsInt8x64().Less(zero).And(m).ToBits() == 0 {
+					p := v.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x64().Permute(packIdx)
+					p.StorePart(dst[di : di+outBytes])
+					si += inBytes
+					di += outBytes
+				}
+			}
 		}
 	}
 
