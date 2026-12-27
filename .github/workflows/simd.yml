@@ -14,7 +14,7 @@ jobs:
       - name: Set up Go 1.28rc1
         uses: actions/setup-go@v6
         with:
-          go-version: "1.28rc1"
+          go-version: "1.28.0-rc.1"
 
       - name: Show Go version & CPU flags
         run: |
@@ -27,7 +27,7 @@ jobs:
           echo "$deps" | grep -q "sonic/loader" && { echo "ERROR: sonic/loader should not be imported on Go 1.28 default build"; exit 1; } || true
 
       - name: Unit & Guard-Page Tests (default Go 1.28)
-        run: go test -count=1 -v -run 'TestSIMD' .
+        run: BASE64X_REQUIRE_SIMD_TIER=avx2 go test -count=1 -v -run 'TestSIMD' .
 
       - name: Full Test Suite (-race, default Go 1.28)
         run: go test -race -count=1 ./...

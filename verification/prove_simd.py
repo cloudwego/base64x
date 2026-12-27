@@ -185,7 +185,27 @@ def verify_source(src: str, sha: str = "", commit: str = "", base64x_src: str | 
     std_et, std_delta = int(m_std_et.group(1), 16), int(m_std_et.group(2), 16)
     url_et, url_delta = int(m_url_et.group(1), 16), int(m_url_et.group(2), 16)
 
-    # 0d. Verify critical source guards are present (prevents silent removal by mutation)
+    # 0d. Extract VBMI LUT sentinel value & loop guard thresholds directly from Go source
+    m_vbmi_sent = re.search(r"l0\[i\]\s*=\s*(0x[0-9a-fA-F]+|\d+)\s*\n\s*l1\[i\]\s*=\s*(0x[0-9a-fA-F]+|\d+)", src)
+    require(m_vbmi_sent is not None, "Could not extract buildVBMIDecLUT sentinel values")
+    vbmi_sent0 = int(m_vbmi_sent.group(1), 0)
+    vbmi_sent1 = int(m_vbmi_sent.group(2), 0)
+
+    def extract_int_guard(pattern: str, label: str) -> int:
+        m = re.search(pattern, src, re.S)
+        require(m is not None, f"Could not extract loop guard {label} from source")
+        return int(m.group(1), 10)
+
+    g_enc_vbmi4_in = extract_int_guard(r"func encodeAVX512VBMI.*?for\s+si\+(\d+)\s*<=\s*n", "enc_vbmi4_in")
+    g_enc_avx2_4_in = extract_int_guard(r"func encodeAVX2.*?for\s+si\+(\d+)\s*<=\s*n", "enc_avx2_4_in")
+    m_dec_vbmi4 = re.search(r"func decodeAVX512VBMI.*?for\s+si\+(\d+)\s*<=\s*n\s*&&\s*di\+(\d+)\s*<=\s*dn", src, re.S)
+    require(m_dec_vbmi4 is not None, "Could not extract decodeAVX512VBMI 4x guard")
+    g_dec_vbmi4_in, g_dec_vbmi4_out = int(m_dec_vbmi4.group(1)), int(m_dec_vbmi4.group(2))
+    m_dec_avx2_4 = re.search(r"func decodeAVX2.*?for\s+si\+(\d+)\s*<=\s*n\s*&&\s*di\+(\d+)\s*<=\s*dn", src, re.S)
+    require(m_dec_avx2_4 is not None, "Could not extract decodeAVX2 4x guard")
+    g_dec_avx2_4_in, g_dec_avx2_4_out = int(m_dec_avx2_4.group(1)), int(m_dec_avx2_4.group(2))
+
+    # Verify critical source guards are present (prevents silent removal by mutation)
     require("LoadUint8x64Part" not in src, "Unsafe LoadUint8x64Part found in source (B1 regression)")
     require("if pad+nb != 4 {" in src, "Missing strict short-padding guard `if pad+nb != 4 {`")
     require("if len(dst)-di < need {" in src, "Missing per-emit scalar bounds check")
@@ -298,9 +318,9 @@ def verify_source(src: str, sha: str = "", commit: str = "", base64x_src: str | 
     print("\n=== 3. AVX-512VBMI Decode, Full 64B Pack & Non-Saturation ===")
     for name, alph_str in [("Std", RFC_STD), ("URL", RFC_URL)]:
         spec = rfc_dec_spec(alph_str)
-        # Verify Go's buildVBMIDecLUT logic matches spec
-        lut0 = [0x80] * 64
-        lut1 = [0x80] * 64
+        # Verify Go's buildVBMIDecLUT logic using source-extracted sentinel values
+        lut0 = [vbmi_sent0] * 64
+        lut1 = [vbmi_sent1] * 64
         for idx_i, ch in enumerate(alph_str):
             b = ord(ch)
             if b < 64:
@@ -429,13 +449,13 @@ def verify_source(src: str, sha: str = "", commit: str = "", base64x_src: str | 
     raw_enc_int = (ni / 3) * 4 + ((ni % 3) * 8 + 5) / 6
     std_enc_int = ((ni + 2) / 3) * 4
 
-    # Prove: Encode 4x (si+208 <= n) implies di+256 <= dn purely from dn >= raw_enc_int! (NOT assumed!)
-    for name, in_guard, in_step, out_foot, out_step in [
-        ("encodeAVX512VBMI 4x", 208, 192, 256, 256),
-        ("encodeAVX512VBMI 1x", 64, 48, 64, 64),
-        ("encodeAVX512VBMI stack-tmp 48B", 48, 48, 64, 64),
-        ("encodeAVX2 4x (after 6B prefix)", 100, 96, 128, 128),
-        ("encodeAVX2 1x (after 6B prefix)", 28, 24, 32, 32),
+    # Prove: Encode 4x/1x guards extracted from Go source imply BOTH physical load AND store fit!
+    for name, in_guard, in_phys_load, in_step, out_foot, out_step in [
+        ("encodeAVX512VBMI 4x", g_enc_vbmi4_in, 144 + 64, 192, 256, 256),
+        ("encodeAVX512VBMI 1x", 64, 64, 48, 64, 64),
+        ("encodeAVX512VBMI stack-tmp 48B", 48, 48, 48, 64, 64),
+        ("encodeAVX2 4x (after 6B prefix)", g_enc_avx2_4_in, 72 - 4 + 32, 96, 128, 128),
+        ("encodeAVX2 1x (after 6B prefix)", 28, 32 - 4, 24, 32, 32),
     ]:
         pre = [ni >= 0, ki >= 0, dni >= raw_enc_int, si + in_guard <= ni]
         check_non_vacuous(name, pre)
@@ -443,13 +463,14 @@ def verify_source(src: str, sha: str = "", commit: str = "", base64x_src: str | 
         s.add(
             *pre,
             z.Or(
-                di + out_foot > dni,              # output store fits purely from API precondition!
+                si + in_phys_load > ni,           # physical load must fit within src[0:n]!
+                di + out_foot > dni,              # physical store fits purely from API precondition!
                 si + in_step > ni,                # input step in-bounds
                 (si + in_step) * 4 != (di + out_step) * 3,  # inductive invariant 4*si' == 3*di' preserved!
                 (ni - (si + in_step)) >= (ni - si),  # strict ranking decrease
             ),
         )
-        check_expect(f"{name}: API precond => physical store in-bounds & strict progress", s, z.unsat)
+        check_expect(f"{name}: source guard => physical load/store in-bounds & strict progress", s, z.unsat)
 
     # Prove AVX2 overlapping load (si - 4 >= 0 and si - 4 + 32 <= n) after 6-byte scalar prefix
     s = z.Solver()
@@ -488,27 +509,29 @@ def verify_source(src: str, sha: str = "", commit: str = "", base64x_src: str | 
     s.add(ni >= 0, ki >= 0, si <= ni, z.Or(di_raw != raw_enc_int, di_std != std_enc_int))
     check_expect("Encode postcondition: final di == EncodedLen(n) (Std & Raw)", s, z.unsat)
 
-    # Decode loops: physical footprint (load & wide-store clamped to dn <= DecodedLen(n))
+    # Decode loops: source-extracted guards must cover actual physical load & wide-store footprints!
     si_d, di_d, dn_d = z.Ints("si_d di_d dn_d")
-    for name, in_load, in_step, out_store, out_step in [
-        ("decodeAVX512VBMI 4x", 256, 256, 208, 192),
-        ("decodeAVX512VBMI 1x", 64, 64, 64, 48),
-        ("decodeAVX512VBMI masked 64->48", 64, 64, 48, 48),
-        ("decodeAVX2 4x", 128, 128, 104, 96),
-        ("decodeAVX2 1x", 32, 32, 32, 24),
+    for name, in_guard, in_phys_load, in_step, out_guard, out_phys_store, out_step in [
+        ("decodeAVX512VBMI 4x", g_dec_vbmi4_in, 192 + 64, 256, g_dec_vbmi4_out, 144 + 64, 192),
+        ("decodeAVX512VBMI 1x", 64, 64, 64, 64, 64, 48),
+        ("decodeAVX512VBMI masked 64->48", 64, 64, 64, 48, 48, 48),
+        ("decodeAVX2 4x", g_dec_avx2_4_in, 96 + 32, 128, g_dec_avx2_4_out, 72 + 32, 96),
+        ("decodeAVX2 1x", 32, 32, 32, 32, 32, 24),
     ]:
-        pre = [ni >= 0, dn_d >= 0, si_d >= 0, di_d >= 0, si_d + in_load <= ni, di_d + out_store <= dn_d]
+        pre = [ni >= 0, dn_d >= 0, si_d >= 0, di_d >= 0, si_d + in_guard <= ni, di_d + out_guard <= dn_d]
         check_non_vacuous(name, pre)
         s = z.Solver()
         s.add(
             *pre,
             z.Or(
+                si_d + in_phys_load > ni,
+                di_d + out_phys_store > dn_d,
                 si_d + in_step > ni,
                 di_d + out_step > dn_d,
                 (ni - (si_d + in_step)) >= (ni - si_d),
             ),
         )
-        check_expect(f"{name}: physical load/store in-bounds & strict progress", s, z.unsat)
+        check_expect(f"{name}: source guard => physical load/store in-bounds & strict progress", s, z.unsat)
 
     # decodeAVX512VBMI stack-tmp tail: 16 <= rem < 64, blocks >= 3 => 12 <= inBytes <= 60 (< 64!)
     has_pad = z.Bool("has_pad")

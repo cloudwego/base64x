@@ -23,9 +23,9 @@ import (
 )
 
 // Pure-Go SIMD backend using Go 1.28's default-enabled simd/archsimd package.
-// Enabled by default on Go 1.28+ amd64 with ZERO GOEXPERIMENT flags, ZERO
-// runtime executable memory mapping (W^X safe), and ZERO dependency on
-// github.com/bytedance/sonic/loader.
+// Enabled by default on Go 1.28+ amd64 with zero GOEXPERIMENT flags, zero
+// runtime executable memory mapping (W^X safe), and zero runtime/import
+// dependency on github.com/bytedance/sonic/loader.
 //
 // Runtime dispatch order on amd64:
 //   1. AVX-512VBMI (VPERMB / VPERMI2B, 4x unrolled: 192B->256B encode, 256B->192B decode)
