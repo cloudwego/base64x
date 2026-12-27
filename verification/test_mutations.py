@@ -54,6 +54,7 @@ def run_mutations() -> None:
         ("weaken decodeAVX512VBMI 4x out guard 208->192 (Z3 sat)", "simd", "for si+256 <= n && di+208 <= dn {", "for si+256 <= n && di+192 <= dn {", False, "decodeAVX512VBMI 4x: source guard => physical load/store in-bounds & strict progress: got sat, expected unsat"),
         ("corrupt unescapeJSONChar case 'r'", "simd", "return '\\r', pos + 1", "return '!', pos + 1", False, "Go unescapeJSONChar changed"),
         ("corrupt unescapeJSONChar ASCII bound", "simd", "if ok && v < 0x80 {", "if ok && v < 0x100 {", False, "Go unescapeJSONChar changed"),
+        ("remove decodeBlockScalar JSON raw CR/LF guard", "simd", "if isJSON && (ch == '\\r' || ch == '\\n') {", "if false && (ch == '\\r' || ch == '\\n') {", False, "Go decodeBlockScalar changed"),
         ("remove short-padding guard", "simd", "if pad+nb != 4 {", "if false {", False, "Missing strict short-padding guard"),
         ("reintroduce unsafe LoadUint8x64Part", "simd", "copy(tmp[:48], src[si:si+48])", "_, _ = archsimd.LoadUint8x64Part(src[si:])", False, "Unsafe LoadUint8x64Part found"),
         ("regress Raw EncodedLen in base64x.go", "base64x", "return n/3*4 + (n%3*8+5)/6", "return (n*8 + 5) / 6", False, "Raw EncodedLen overflow-safe formula missing"),

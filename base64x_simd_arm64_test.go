@@ -145,6 +145,17 @@ func TestSIMDNEONAllTiersAndEncodings(t *testing.T) {
 			if err != nil || !bytes.Equal(gotJSON, wantJSON) {
 				t.Fatalf("%s valid JSON escape mismatch: got=%x want=%x err=%v", tr.name, gotJSON, wantJSON, err)
 			}
+
+			// DecodeUnsafe remaining capacity & prefix preservation.
+			exact := make([]byte, 0, 1)
+			if n, err := StdEncoding.DecodeUnsafe(&exact, []byte("TQ==")); err != nil || n != 1 || string(exact) != "M" {
+				t.Fatalf("%s DecodeUnsafe exact cap failed: n=%d err=%v buf=%q", tr.name, n, err, exact)
+			}
+			dst := make([]byte, 0, 8)
+			buf := append(dst[:0:8], "PRE"...)
+			if n, err := StdEncoding.DecodeUnsafe(&buf, []byte("QUJDQUJD")); err == nil || n != 0 || string(buf) != "PRE" {
+				t.Fatalf("%s DecodeUnsafe remain check failed: n=%d err=%v buf=%q", tr.name, n, err, buf)
+			}
 		})
 	}
 }

@@ -29,6 +29,8 @@ Reads `base64x_simd_amd64.go` directly from the current repository checkout
   5. Anti-vacuity checks confirming lemma preconditions are satisfiable.
 """
 
+from __future__ import annotations
+
 import hashlib
 import pathlib
 import re
@@ -631,6 +633,21 @@ def verify_source(src: str, sha: str = "", commit: str = "", base64x_src: str | 
         require(ch == 0xFF and npos <= len(bad), f"malformed {bad!r} must be rejected safely")
     print("  [OK] unescapeJSONChar byte-level verification (256 escapes + 131,072 \\uXXXX + malformed): 0 violations")
 
+    # Bind decodeBlockScalar FSM to the exact reviewed Go implementation in base64x_simd_common.go.
+    m_dbs = re.search(
+        r"func decodeBlockScalar\(dst, src \[\]byte, si, di int, tab \*\[256\]uint8, mode int\) \(int, int, error\) \{.*?\n\}",
+        src,
+        re.S,
+    )
+    require(m_dbs is not None, "Could not extract func decodeBlockScalar from Go source")
+    dbs_norm = re.sub(r"\s+", " ", m_dbs.group(0)).strip()
+    dbs_sha = hashlib.sha256(dbs_norm.encode("utf-8")).hexdigest()
+    expected_dbs_sha = "1cc3a76938912bb16afc5299f0d4a2ac1453fab3cef71e992ae2ea08e835afc6"
+    require(
+        dbs_sha == expected_dbs_sha,
+        f"Go decodeBlockScalar changed without updating proof model (sha256={dbs_sha}, expected={expected_dbs_sha})",
+    )
+
     # Ranking-function & emit-bounds FSM for decodeBlockScalar (STD, RAW, JSON_STD)
     for mode in ("STD", "RAW", "JSON_STD"):
         is_raw = mode == "RAW"
@@ -677,91 +694,96 @@ def verify_source(src: str, sha: str = "", commit: str = "", base64x_src: str | 
     # --- 7. ARM64 NEON (base64x_simd_arm64.go) Verification ---
     if arm64_src is None:
         arm64_path = default_source_path().parent / "base64x_simd_arm64.go"
-        if arm64_path.exists():
-            arm64_src = arm64_path.read_text(encoding="utf-8")
-    if arm64_src is not None:
-        print("\n=== 7. ARM64 NEON (base64x_simd_arm64.go) Verification ===")
-        require("LoadUint8x16Part" not in arm64_src, "ARM64 NEON must not use unmasked LoadUint8x16Part")
-        require("if avail > need {" in arm64_src, "ARM64 NEON missing wide-store DecodedLen clamp")
+        require(arm64_path.exists(), f"Missing ARM64 NEON source file: {arm64_path}")
+        arm64_src = arm64_path.read_text(encoding="utf-8")
+    print("\n=== 7. ARM64 NEON (base64x_simd_arm64.go) Verification ===")
+    require("LoadUint8x16Part" not in arm64_src, "ARM64 NEON must not use unmasked LoadUint8x16Part")
+    require("if avail > need {" in arm64_src, "ARM64 NEON missing wide-store DecodedLen clamp")
 
-        neon_enc_shuf = parse_go_array(arm64_src, "neonEncShuf", 16)
-        neon_enc_lut_std = parse_go_array(arm64_src, "neonEncLUTStd", 16)
-        neon_enc_lut_url = parse_go_array(arm64_src, "neonEncLUTURL", 16)
-        neon_dec_shift_std = parse_go_array(arm64_src, "neonDecShiftStd", 16)
-        neon_dec_shift_url = parse_go_array(arm64_src, "neonDecShiftURL", 16)
-        neon_dec_invmask_std = parse_go_array(arm64_src, "neonDecInvMaskStd", 16)
-        neon_dec_invmask_url = parse_go_array(arm64_src, "neonDecInvMaskURL", 16)
-        neon_dec_bits = parse_go_array(arm64_src, "neonDecBits", 16)
-        neon_dec_pack = parse_go_array(arm64_src, "neonDecPack", 16)
+    neon_enc_shuf = parse_go_array(arm64_src, "neonEncShuf", 16)
+    neon_enc_lut_std = parse_go_array(arm64_src, "neonEncLUTStd", 16)
+    neon_enc_lut_url = parse_go_array(arm64_src, "neonEncLUTURL", 16)
+    neon_dec_shift_std = parse_go_array(arm64_src, "neonDecShiftStd", 16)
+    neon_dec_shift_url = parse_go_array(arm64_src, "neonDecShiftURL", 16)
+    neon_dec_invmask_std = parse_go_array(arm64_src, "neonDecInvMaskStd", 16)
+    neon_dec_invmask_url = parse_go_array(arm64_src, "neonDecInvMaskURL", 16)
+    neon_dec_bits = parse_go_array(arm64_src, "neonDecBits", 16)
+    neon_dec_pack = parse_go_array(arm64_src, "neonDecPack", 16)
 
-        # Verify NEON 16B encode shuffle & LUT parity with verified AVX2 tables
-        for g in range(4):
-            want_g = [3 * g + 1, 3 * g + 0, 3 * g + 2, 3 * g + 1]
-            require(neon_enc_shuf[4 * g : 4 * g + 4] == want_g, f"NEON neonEncShuf group {g} mismatch")
-        require(neon_enc_lut_std == avx2_enc_lut_std[:16], "NEON Std encode LUT diverged from AVX2")
-        require(neon_enc_lut_url == avx2_enc_lut_url[:16], "NEON URL encode LUT diverged from AVX2")
-        require(neon_dec_shift_std == avx2_dec_shift_std[:16] and neon_dec_shift_url == avx2_dec_shift_url[:16], "NEON decode shift LUT diverged")
-        require(neon_dec_invmask_std == avx2_dec_invmask_std[:16] and neon_dec_invmask_url == avx2_dec_invmask_url[:16], "NEON decode invMask diverged")
-        require(neon_dec_bits == avx2_dec_bits[:16], "NEON decode bits LUT diverged")
+    # Verify NEON 16B encode shuffle & LUT parity with verified AVX2 tables
+    for g in range(4):
+        want_g = [3 * g + 1, 3 * g + 0, 3 * g + 2, 3 * g + 1]
+        require(neon_enc_shuf[4 * g : 4 * g + 4] == want_g, f"NEON neonEncShuf group {g} mismatch")
+    require(neon_enc_lut_std == avx2_enc_lut_std[:16], "NEON Std encode LUT diverged from AVX2")
+    require(neon_enc_lut_url == avx2_enc_lut_url[:16], "NEON URL encode LUT diverged from AVX2")
+    require(neon_dec_shift_std == avx2_dec_shift_std[:16] and neon_dec_shift_url == avx2_dec_shift_url[:16], "NEON decode shift LUT diverged")
+    require(neon_dec_invmask_std == avx2_dec_invmask_std[:16] and neon_dec_invmask_url == avx2_dec_invmask_url[:16], "NEON decode invMask diverged")
+    require(neon_dec_bits == avx2_dec_bits[:16], "NEON decode bits LUT diverged")
 
-        # Verify NEON 16B decode pack (shift/OR bit-packing + VTBL neonDecPack)
-        want_npack = [2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12]
-        require(neon_dec_pack[:12] == want_npack, f"NEON neonDecPack mismatch: got {neon_dec_pack[:12]}, want {want_npack}")
+    # Verify NEON 16B decode pack (shift/OR bit-packing + VTBL neonDecPack)
+    want_npack = [2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12]
+    require(neon_dec_pack[:12] == want_npack, f"NEON neonDecPack mismatch: got {neon_dec_pack[:12]}, want {want_npack}")
 
-        pm0 = extract_hex_const(arm64_src, r"pMask0\s*:=\s*archsimd\.BroadcastUint32x4\((0x[0-9a-fA-F]+)\)", "neon_pMask0")
-        pm1 = extract_hex_const(arm64_src, r"pMask1\s*:=\s*archsimd\.BroadcastUint32x4\((0x[0-9a-fA-F]+)\)", "neon_pMask1")
-        pm2 = extract_hex_const(arm64_src, r"pMask2\s*:=\s*archsimd\.BroadcastUint32x4\((0x[0-9a-fA-F]+)\)", "neon_pMask2")
-        # Extract NEON encode masks/mul, decode etVal/deltaVal, and pack shift immediates directly from source
-        n_m0lo = extract_hex_const(arm64_src, r"mask0Lo\s*:=\s*archsimd\.BroadcastUint32x4\((0x[0-9a-fA-F]+)\)", "neon_mask0Lo")
-        n_m0hi = extract_hex_const(arm64_src, r"mask0Hi\s*:=\s*archsimd\.BroadcastUint32x4\((0x[0-9a-fA-F]+)\)", "neon_mask0Hi")
-        n_m1 = extract_hex_const(arm64_src, r"mask1\s*:=\s*archsimd\.BroadcastUint32x4\((0x[0-9a-fA-F]+)\)", "neon_mask1")
-        n_mul1 = extract_hex_const(arm64_src, r"mul1\s*:=\s*archsimd\.BroadcastUint32x4\((0x[0-9a-fA-F]+)\)", "neon_mul1")
-        require(n_m0lo == avx2_mask0_lo and n_m0hi == avx2_mask0_hi and n_m1 == avx2_mask1 and n_mul1 == avx2_mul1,
-                "NEON encode masks/mul1 diverged from verified AVX2 constants")
-        m_n_std_et = re.search(r"etVal,\s*deltaVal\s*:=\s*uint8\((0x[0-9a-fA-F]+)\),\s*uint8\((0x[0-9a-fA-F]+)\)", arm64_src)
-        m_n_url_et = re.search(r"etVal,\s*deltaVal\s*=\s*uint8\((0x[0-9a-fA-F]+)\),\s*uint8\((0x[0-9a-fA-F]+)\)", arm64_src)
-        require(m_n_std_et is not None and m_n_url_et is not None, "Could not extract NEON etVal/deltaVal")
-        require(int(m_n_std_et.group(1), 16) == std_et and int(m_n_std_et.group(2), 16) == std_delta, "NEON Std etVal/deltaVal diverged")
-        require(int(m_n_url_et.group(1), 16) == url_et and int(m_n_url_et.group(2), 16) == url_delta, "NEON URL etVal/deltaVal diverged")
-        m_nsh = re.search(
-            r"And\(pMask0\)\.ShiftAllLeft\((\d+)\)\.Or\(.*?And\(pMask1\)\.ShiftAllLeft\((\d+)\)\)\.Or\(.*?And\(pMask2\)\.ShiftAllRight\((\d+)\)\)\.Or\(.*?ShiftAllRight\((\d+)\)",
-            arm64_src,
-        )
-        require(m_nsh is not None, "Could not extract NEON shift+OR pack immediates")
-        sh_l0, sh_l1, sh_r2, sh_r3 = (int(m_nsh.group(k)) for k in (1, 2, 3, 4))
-        s32_in = z.Concat(v3, v2, v1, v0)
-        dw_neon = (
-            ((s32_in & z.BitVecVal(pm0, 32)) << sh_l0)
-            | ((s32_in & z.BitVecVal(pm1, 32)) << sh_l1)
-            | z.LShR(s32_in & z.BitVecVal(pm2, 32), sh_r2)
-            | z.LShR(s32_in, sh_r3)
-        )
-        s = z.Solver()
-        s.add(
-            *pre_v,
-            z.Or(
-                z.Extract(23, 16, dw_neon) != ref0,
-                z.Extract(15, 8, dw_neon) != ref1,
-                z.Extract(7, 0, dw_neon) != ref2,
-            ),
-        )
-        check_expect("ARM64 NEON 4x6->3B shift+OR bit-packing exact", s, z.unsat)
+    pm0 = extract_hex_const(arm64_src, r"pMask0\s*:=\s*archsimd\.BroadcastUint32x4\((0x[0-9a-fA-F]+)\)", "neon_pMask0")
+    pm1 = extract_hex_const(arm64_src, r"pMask1\s*:=\s*archsimd\.BroadcastUint32x4\((0x[0-9a-fA-F]+)\)", "neon_pMask1")
+    pm2 = extract_hex_const(arm64_src, r"pMask2\s*:=\s*archsimd\.BroadcastUint32x4\((0x[0-9a-fA-F]+)\)", "neon_pMask2")
+    # Extract NEON encode masks/mul, decode etVal/deltaVal, and pack shift immediates directly from source
+    n_m0lo = extract_hex_const(arm64_src, r"mask0Lo\s*:=\s*archsimd\.BroadcastUint32x4\((0x[0-9a-fA-F]+)\)", "neon_mask0Lo")
+    n_m0hi = extract_hex_const(arm64_src, r"mask0Hi\s*:=\s*archsimd\.BroadcastUint32x4\((0x[0-9a-fA-F]+)\)", "neon_mask0Hi")
+    n_m1 = extract_hex_const(arm64_src, r"mask1\s*:=\s*archsimd\.BroadcastUint32x4\((0x[0-9a-fA-F]+)\)", "neon_mask1")
+    n_mul1 = extract_hex_const(arm64_src, r"mul1\s*:=\s*archsimd\.BroadcastUint32x4\((0x[0-9a-fA-F]+)\)", "neon_mul1")
+    require(n_m0lo == avx2_mask0_lo and n_m0hi == avx2_mask0_hi and n_m1 == avx2_mask1 and n_mul1 == avx2_mul1,
+            "NEON encode masks/mul1 diverged from verified AVX2 constants")
+    m_n_std_et = re.search(r"etVal,\s*deltaVal\s*:=\s*uint8\((0x[0-9a-fA-F]+)\),\s*uint8\((0x[0-9a-fA-F]+)\)", arm64_src)
+    m_n_url_et = re.search(r"etVal,\s*deltaVal\s*=\s*uint8\((0x[0-9a-fA-F]+)\),\s*uint8\((0x[0-9a-fA-F]+)\)", arm64_src)
+    require(m_n_std_et is not None and m_n_url_et is not None, "Could not extract NEON etVal/deltaVal")
+    require(int(m_n_std_et.group(1), 16) == std_et and int(m_n_std_et.group(2), 16) == std_delta, "NEON Std etVal/deltaVal diverged")
+    require(int(m_n_url_et.group(1), 16) == url_et and int(m_n_url_et.group(2), 16) == url_delta, "NEON URL etVal/deltaVal diverged")
+    m_nsh = re.search(
+        r"And\(pMask0\)\.ShiftAllLeft\((\d+)\)\.Or\(.*?And\(pMask1\)\.ShiftAllLeft\((\d+)\)\)\.Or\(.*?And\(pMask2\)\.ShiftAllRight\((\d+)\)\)\.Or\(.*?ShiftAllRight\((\d+)\)",
+        arm64_src,
+    )
+    require(m_nsh is not None, "Could not extract NEON shift+OR pack immediates")
+    sh_l0, sh_l1, sh_r2, sh_r3 = (int(m_nsh.group(k)) for k in (1, 2, 3, 4))
+    s32_in = z.Concat(v3, v2, v1, v0)
+    dw_neon = (
+        ((s32_in & z.BitVecVal(pm0, 32)) << sh_l0)
+        | ((s32_in & z.BitVecVal(pm1, 32)) << sh_l1)
+        | z.LShR(s32_in & z.BitVecVal(pm2, 32), sh_r2)
+        | z.LShR(s32_in, sh_r3)
+    )
+    s = z.Solver()
+    s.add(
+        *pre_v,
+        z.Or(
+            z.Extract(23, 16, dw_neon) != ref0,
+            z.Extract(15, 8, dw_neon) != ref1,
+            z.Extract(7, 0, dw_neon) != ref2,
+        ),
+    )
+    check_expect("ARM64 NEON 4x6->3B shift+OR bit-packing exact", s, z.unsat)
 
-        # Verify NEON 4x loop source guards cover physical 16B loads/stores
-        m_ne4 = re.search(r"func encodeNEON.*?for\s+si\+(\d+)\s*<=\s*n", arm64_src, re.S)
-        require(m_ne4 is not None, "Could not extract encodeNEON 4x guard")
-        g_ne4 = int(m_ne4.group(1))
-        s = z.Solver()
-        s.add(ni >= 0, ki >= 0, dni >= raw_enc_int, si + g_ne4 <= ni, z.Or(si + 36 + 16 > ni, di + 64 > dni))
-        check_expect("encodeNEON 4x: source guard => physical 16B load/store in-bounds", s, z.unsat)
+    # Verify NEON 4x loop source guards cover physical 16B loads/stores
+    m_ne4 = re.search(r"func encodeNEON.*?for\s+si\+(\d+)\s*<=\s*n", arm64_src, re.S)
+    require(m_ne4 is not None, "Could not extract encodeNEON 4x guard")
+    g_ne4 = int(m_ne4.group(1))
+    s = z.Solver()
+    s.add(ni >= 0, ki >= 0, dni >= raw_enc_int, si + g_ne4 <= ni, z.Or(si + 36 + 16 > ni, di + 64 > dni))
+    check_expect("encodeNEON 4x: source guard => physical 16B load/store in-bounds", s, z.unsat)
 
-        m_nd4 = re.search(r"func decodeNEON.*?for\s+si\+(\d+)\s*<=\s*n\s*&&\s*di\+(\d+)\s*<=\s*dn", arm64_src, re.S)
-        require(m_nd4 is not None, "Could not extract decodeNEON 4x guard")
-        g_nd4_in, g_nd4_out = int(m_nd4.group(1)), int(m_nd4.group(2))
-        s = z.Solver()
-        s.add(ni >= 0, dn_d >= 0, si_d >= 0, di_d >= 0, si_d + g_nd4_in <= ni, di_d + g_nd4_out <= dn_d,
-              z.Or(si_d + 48 + 16 > ni, di_d + 36 + 16 > dn_d))
-        check_expect("decodeNEON 4x: source guard => physical 16B load/store in-bounds", s, z.unsat)
+    m_nd4 = re.search(r"func decodeNEON.*?for\s+si\+(\d+)\s*<=\s*n\s*&&\s*di\+(\d+)\s*<=\s*dn", arm64_src, re.S)
+    require(m_nd4 is not None, "Could not extract decodeNEON 4x guard")
+    g_nd4_in, g_nd4_out = int(m_nd4.group(1)), int(m_nd4.group(2))
+    s = z.Solver()
+    s.add(ni >= 0, dn_d >= 0, si_d >= 0, di_d >= 0, si_d + g_nd4_in <= ni, di_d + g_nd4_out <= dn_d,
+          z.Or(si_d + 48 + 16 > ni, di_d + 36 + 16 > dn_d))
+    check_expect("decodeNEON 4x: source guard => physical 16B load/store in-bounds", s, z.unsat)
+
+    # Verify NEON 1x loops & 16B->12B StorePart tail
+    require("for si+16 <= n {" in arm64_src, "encodeNEON 1x loop guard missing")
+    require("for si+16 <= n && di+16 <= dn {" in arm64_src, "decodeNEON 1x loop guard missing")
+    require("if si+16 <= n && di+12 <= dn {" in arm64_src and "r.StorePart(dst[di : di+12])" in arm64_src,
+            "decodeNEON 16B->12B StorePart tail missing")
 
     print("\nAll modeled verification obligations passed.")
     print("Note: Compiler lowering & runtime memory safety are independently verified by guard-page & -race tests.")

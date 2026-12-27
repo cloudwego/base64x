@@ -23,6 +23,10 @@ jobs:
 
       - name: Verify default Go 1.28 SIMD has ZERO sonic/loader dependency (no GOEXPERIMENT needed)
         run: |
+          files=$(go list -f '{{join .GoFiles " "}}' .)
+          echo "GoFiles=$files"
+          echo "$files" | grep -q "base64x_simd_amd64.go" || { echo "ERROR: base64x_simd_amd64.go not selected"; exit 1; }
+          echo "$files" | grep -q "base64x_simd_common.go" || { echo "ERROR: base64x_simd_common.go not selected"; exit 1; }
           deps=$(go list -f '{{join .Deps "\n"}}' .)
           echo "$deps" | grep -q "sonic/loader" && { echo "ERROR: sonic/loader should not be imported on Go 1.28 default build"; exit 1; } || true
 
