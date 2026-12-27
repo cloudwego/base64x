@@ -92,21 +92,27 @@ var (
 		0x00, 0x00, 0x13, 0x04, 0xbf, 0xbf, 0xb9, 0xb9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 		0x00, 0x00, 0x13, 0x04, 0xbf, 0xbf, 0xb9, 0xb9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 	}
-	avx2DecMaskStd = [32]uint8{
-		0xa8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf0, 0x54, 0x50, 0x50, 0x50, 0x54,
-		0xa8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf0, 0x54, 0x50, 0x50, 0x50, 0x54,
+	avx2DecInvMaskStd = [32]uint8{
+		^uint8(0xa8), ^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf8),
+		^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf0), ^uint8(0x54), ^uint8(0x50), ^uint8(0x50), ^uint8(0x50), ^uint8(0x54),
+		^uint8(0xa8), ^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf8),
+		^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf0), ^uint8(0x54), ^uint8(0x50), ^uint8(0x50), ^uint8(0x50), ^uint8(0x54),
 	}
 	avx2DecShiftURL = [32]uint8{
 		0x00, 0x00, 0x11, 0x04, 0xbf, 0xbf, 0xb9, 0xb9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 		0x00, 0x00, 0x11, 0x04, 0xbf, 0xbf, 0xb9, 0xb9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 	}
-	avx2DecMaskURL = [32]uint8{
-		0xa8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf0, 0x50, 0x50, 0x54, 0x50, 0x70,
-		0xa8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf8, 0xf0, 0x50, 0x50, 0x54, 0x50, 0x70,
+	avx2DecInvMaskURL = [32]uint8{
+		^uint8(0xa8), ^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf8),
+		^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf0), ^uint8(0x50), ^uint8(0x50), ^uint8(0x54), ^uint8(0x50), ^uint8(0x70),
+		^uint8(0xa8), ^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf8),
+		^uint8(0xf8), ^uint8(0xf8), ^uint8(0xf0), ^uint8(0x50), ^uint8(0x50), ^uint8(0x54), ^uint8(0x50), ^uint8(0x70),
 	}
+	// Bit 0 is 1 in every byte of avx2DecInvMask{Std,URL}, so setting entries 8..15
+	// to 0x01 guarantees any non-ASCII byte (>= 0x80) produces a non-zero error bit.
 	avx2DecBits = [32]uint8{
-		0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-		0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+		0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
 	}
 	avx2DecPack = [32]int8{
 		2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -128, -128, -128, -128,
@@ -303,25 +309,36 @@ func encodeAVX2(dst, src []byte, url, raw bool) {
 	dp := unsafe.Pointer(&dst[0])
 	si, di := 6, 8
 
-	for si+52 <= n {
+	// 4x unrolled hot loop: 96 input bytes -> 128 output bytes per iteration.
+	for si+100 <= n {
 		in0 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(sp, si-4)))
 		in1 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(sp, si+20)))
+		in2 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(sp, si+44)))
+		in3 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(sp, si+68)))
 		sh0 := in0.PermuteOrZeroGrouped(shuf4)
 		sh1 := in1.PermuteOrZeroGrouped(shuf4)
+		sh2 := in2.PermuteOrZeroGrouped(shuf4)
+		sh3 := in3.PermuteOrZeroGrouped(shuf4)
 		idx0 := sh0.AsUint32x8().And(mask0).AsUint16x16().MulHigh(mul0).Or(sh0.AsUint32x8().And(mask1).AsUint16x16().Mul(mul1)).AsUint8x32()
 		idx1 := sh1.AsUint32x8().And(mask0).AsUint16x16().MulHigh(mul0).Or(sh1.AsUint32x8().And(mask1).AsUint16x16().Mul(mul1)).AsUint8x32()
-		res0 := idx0.SubSaturated(c51).Add(c13.Masked(idx0.Less(c26)))
-		res1 := idx1.SubSaturated(c51).Add(c13.Masked(idx1.Less(c26)))
+		idx2 := sh2.AsUint32x8().And(mask0).AsUint16x16().MulHigh(mul0).Or(sh2.AsUint32x8().And(mask1).AsUint16x16().Mul(mul1)).AsUint8x32()
+		idx3 := sh3.AsUint32x8().And(mask0).AsUint16x16().MulHigh(mul0).Or(sh3.AsUint32x8().And(mask1).AsUint16x16().Mul(mul1)).AsUint8x32()
+		res0 := idx0.SubSaturated(c51).Add(idx0.Less(c26).ToInt8x32().AsUint8x32().And(c13))
+		res1 := idx1.SubSaturated(c51).Add(idx1.Less(c26).ToInt8x32().AsUint8x32().And(c13))
+		res2 := idx2.SubSaturated(c51).Add(idx2.Less(c26).ToInt8x32().AsUint8x32().And(c13))
+		res3 := idx3.SubSaturated(c51).Add(idx3.Less(c26).ToInt8x32().AsUint8x32().And(c13))
 		idx0.Add(lut.PermuteOrZeroGrouped(res0.AsInt8x32())).StoreArray((*[32]uint8)(unsafe.Add(dp, di)))
 		idx1.Add(lut.PermuteOrZeroGrouped(res1.AsInt8x32())).StoreArray((*[32]uint8)(unsafe.Add(dp, di+32)))
-		si += 48
-		di += 64
+		idx2.Add(lut.PermuteOrZeroGrouped(res2.AsInt8x32())).StoreArray((*[32]uint8)(unsafe.Add(dp, di+64)))
+		idx3.Add(lut.PermuteOrZeroGrouped(res3.AsInt8x32())).StoreArray((*[32]uint8)(unsafe.Add(dp, di+96)))
+		si += 96
+		di += 128
 	}
 	for si+28 <= n {
 		in := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(sp, si-4)))
 		sh := in.PermuteOrZeroGrouped(shuf4)
 		idx := sh.AsUint32x8().And(mask0).AsUint16x16().MulHigh(mul0).Or(sh.AsUint32x8().And(mask1).AsUint16x16().Mul(mul1)).AsUint8x32()
-		res := idx.SubSaturated(c51).Add(c13.Masked(idx.Less(c26)))
+		res := idx.SubSaturated(c51).Add(idx.Less(c26).ToInt8x32().AsUint8x32().And(c13))
 		idx.Add(lut.PermuteOrZeroGrouped(res.AsInt8x32())).StoreArray((*[32]uint8)(unsafe.Add(dp, di)))
 		si += 24
 		di += 32
@@ -479,23 +496,22 @@ func decodeAVX2(dst, src []byte, mode int) (int, error) {
 	if n < 32 || dn < 32 {
 		return decodeScalar(dst, src, mode)
 	}
-	stArr, mtArr := &avx2DecShiftStd, &avx2DecMaskStd
-	etVal, rtVal := uint8(0x2f), uint8(0x10)
+	stArr, invMtArr := &avx2DecShiftStd, &avx2DecInvMaskStd
+	etVal, deltaVal := uint8(0x2f), uint8(0xfd) // 0x10 - 0x13 = -3 (mod 256)
 	tab := &scalarDecTabStd
 	if (mode & _MODE_URL) != 0 {
-		stArr, mtArr = &avx2DecShiftURL, &avx2DecMaskURL
-		etVal, rtVal = uint8(0x5f), uint8(0xe0)
+		stArr, invMtArr = &avx2DecShiftURL, &avx2DecInvMaskURL
+		etVal, deltaVal = uint8(0x5f), uint8(0x21) // 0xe0 - 0xbf = +33 (mod 256)
 		tab = &scalarDecTabURL
 	}
 	st := archsimd.LoadUint8x32Array(stArr)
-	mt := archsimd.LoadUint8x32Array(mtArr)
+	invMt := archsimd.LoadUint8x32Array(invMtArr)
 	bt := archsimd.LoadUint8x32Array(&avx2DecBits)
 	pt := archsimd.LoadInt8x32Array(&avx2DecPack)
 	perm := archsimd.LoadUint32x8Array(&avx2DecPerm)
 	et := archsimd.BroadcastUint8x32(etVal)
-	rt := archsimd.BroadcastUint8x32(rtVal)
+	delta := archsimd.BroadcastUint8x32(deltaVal)
 	c0f := archsimd.BroadcastUint8x32(0x0f)
-	c3f := archsimd.BroadcastUint8x32(0x3f)
 	zero := archsimd.BroadcastUint8x32(0)
 	madd1 := archsimd.BroadcastUint32x8(0x01400140).AsInt8x32()
 	madd2 := archsimd.BroadcastUint32x8(0x00011000).AsInt16x16()
@@ -505,38 +521,58 @@ func decodeAVX2(dst, src []byte, mode int) (int, error) {
 	si, di := 0, 0
 
 	for {
-		for si+64 <= n && di+56 <= dn {
+		// 4x unrolled hot loop: 128 input bytes -> 96 output bytes, single error check per 128B.
+		for si+128 <= n && di+104 <= dn {
 			v0 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(sp, si)))
 			v1 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(sp, si+32)))
-			vl0 := v0.And(c0f)
-			vh0 := v0.AsUint32x8().ShiftAllRight(4).AsUint8x32().And(c0f)
-			vl1 := v1.And(c0f)
-			vh1 := v1.AsUint32x8().ShiftAllRight(4).AsUint8x32().And(c0f)
-			e0 := mt.PermuteOrZeroGrouped(vl0.AsInt8x32()).And(bt.PermuteOrZeroGrouped(vh0.AsInt8x32())).Equal(zero)
-			e1 := mt.PermuteOrZeroGrouped(vl1.AsInt8x32()).And(bt.PermuteOrZeroGrouped(vh1.AsInt8x32())).Equal(zero)
-			if e0.Or(e1).ToBits() != 0 {
+			v2 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(sp, si+64)))
+			v3 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(sp, si+96)))
+
+			vl0 := v0.And(c0f).AsInt8x32()
+			vh0 := v0.AsUint32x8().ShiftAllRight(4).AsUint8x32().And(c0f).AsInt8x32()
+			vl1 := v1.And(c0f).AsInt8x32()
+			vh1 := v1.AsUint32x8().ShiftAllRight(4).AsUint8x32().And(c0f).AsInt8x32()
+			vl2 := v2.And(c0f).AsInt8x32()
+			vh2 := v2.AsUint32x8().ShiftAllRight(4).AsUint8x32().And(c0f).AsInt8x32()
+			vl3 := v3.And(c0f).AsInt8x32()
+			vh3 := v3.AsUint32x8().ShiftAllRight(4).AsUint8x32().And(c0f).AsInt8x32()
+
+			e01 := invMt.PermuteOrZeroGrouped(vl0).And(bt.PermuteOrZeroGrouped(vh0)).
+				Or(invMt.PermuteOrZeroGrouped(vl1).And(bt.PermuteOrZeroGrouped(vh1)))
+			e23 := invMt.PermuteOrZeroGrouped(vl2).And(bt.PermuteOrZeroGrouped(vh2)).
+				Or(invMt.PermuteOrZeroGrouped(vl3).And(bt.PermuteOrZeroGrouped(vh3)))
+			if e01.Or(e23).NotEqual(zero).ToBits() != 0 {
 				break
 			}
-			sv0 := rt.Merge(st.PermuteOrZeroGrouped(vh0.AsInt8x32()), v0.Equal(et))
-			sv1 := rt.Merge(st.PermuteOrZeroGrouped(vh1.AsInt8x32()), v1.Equal(et))
-			r0 := v0.Add(sv0).And(c3f).DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x32().PermuteOrZeroGrouped(pt).AsUint32x8().Permute(perm).AsUint8x32()
-			r1 := v1.Add(sv1).And(c3f).DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x32().PermuteOrZeroGrouped(pt).AsUint32x8().Permute(perm).AsUint8x32()
+
+			s0 := v0.Add(st.PermuteOrZeroGrouped(vh0)).Add(v0.Equal(et).ToInt8x32().AsUint8x32().And(delta))
+			s1 := v1.Add(st.PermuteOrZeroGrouped(vh1)).Add(v1.Equal(et).ToInt8x32().AsUint8x32().And(delta))
+			s2 := v2.Add(st.PermuteOrZeroGrouped(vh2)).Add(v2.Equal(et).ToInt8x32().AsUint8x32().And(delta))
+			s3 := v3.Add(st.PermuteOrZeroGrouped(vh3)).Add(v3.Equal(et).ToInt8x32().AsUint8x32().And(delta))
+
+			r0 := s0.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x32().PermuteOrZeroGrouped(pt).AsUint32x8().Permute(perm).AsUint8x32()
+			r1 := s1.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x32().PermuteOrZeroGrouped(pt).AsUint32x8().Permute(perm).AsUint8x32()
+			r2 := s2.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x32().PermuteOrZeroGrouped(pt).AsUint32x8().Permute(perm).AsUint8x32()
+			r3 := s3.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x32().PermuteOrZeroGrouped(pt).AsUint32x8().Permute(perm).AsUint8x32()
+
 			r0.StoreArray((*[32]uint8)(unsafe.Add(dp, di)))
 			r1.StoreArray((*[32]uint8)(unsafe.Add(dp, di+24)))
-			si += 64
-			di += 48
+			r2.StoreArray((*[32]uint8)(unsafe.Add(dp, di+48)))
+			r3.StoreArray((*[32]uint8)(unsafe.Add(dp, di+72)))
+			si += 128
+			di += 96
 		}
 		hitSpecial := false
 		for si+32 <= n && di+32 <= dn {
 			v0 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(sp, si)))
-			vl := v0.And(c0f)
-			vh := v0.AsUint32x8().ShiftAllRight(4).AsUint8x32().And(c0f)
-			if mt.PermuteOrZeroGrouped(vl.AsInt8x32()).And(bt.PermuteOrZeroGrouped(vh.AsInt8x32())).Equal(zero).ToBits() != 0 {
+			vl := v0.And(c0f).AsInt8x32()
+			vh := v0.AsUint32x8().ShiftAllRight(4).AsUint8x32().And(c0f).AsInt8x32()
+			if invMt.PermuteOrZeroGrouped(vl).And(bt.PermuteOrZeroGrouped(vh)).NotEqual(zero).ToBits() != 0 {
 				hitSpecial = true
 				break
 			}
-			sv := rt.Merge(st.PermuteOrZeroGrouped(vh.AsInt8x32()), v0.Equal(et))
-			r := v0.Add(sv).And(c3f).DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x32().PermuteOrZeroGrouped(pt).AsUint32x8().Permute(perm).AsUint8x32()
+			s := v0.Add(st.PermuteOrZeroGrouped(vh)).Add(v0.Equal(et).ToInt8x32().AsUint8x32().And(delta))
+			r := s.DotProductPairsSaturated(madd1).DotProductPairs(madd2).AsUint8x32().PermuteOrZeroGrouped(pt).AsUint32x8().Permute(perm).AsUint8x32()
 			r.StoreArray((*[32]uint8)(unsafe.Add(dp, di)))
 			si += 32
 			di += 24
