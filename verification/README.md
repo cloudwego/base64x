@@ -33,18 +33,33 @@ in GitHub Actions (`.github/workflows/formal-verification.yml`).
    exhaustively checks the modeled `unescapeJSONChar` (`\r`, `\n`, `\/`,
    `\uXXXX`, truncated/invalid/non-ASCII escapes) and `decodeBlockScalar`
    padding rejection (`pad+nb != 4`) and emit bounds.
-5. **Anti-vacuity & targeted mutation tests (`test_mutations.py`)**:
+5. **Anti-vacuity & targeted source mutation tests (`test_mutations.py`)**:
    verifies lemma preconditions are satisfiable and confirms that 24 specific
    source mutations each trigger their expected verification failure (requiring
    exact `got sat, expected unsat` for Z3 counterexamples).
+6. **Compiled assembly property gate & Z3 kernel lifter (`verify_asm.py`, `test_asm_mutations.py`)**:
+   operates directly on Go 1.28+ compiled ELF64 test binaries (`GOARCH=amd64`
+   and `GOARCH=arm64`) and their `go tool objdump` disassembly:
+   - **Tier 1 (Property Gate)**: enforces AVX2 ISA purity (zero `ZMM`/`K`
+     registers and zero AVX-512/EVEX mnemonics in `encodeAVX2`/`decodeAVX2`),
+     zero heap allocations / `runtime.memmove` calls across all 6 SIMD
+     functions, and mandatory hardware SIMD lowering & compiled loop strides.
+   - **Tier 2 (Straight-Line Assembly → Z3 Lifter)**: reads constant tables
+     directly from ELF `.rodata`/`.noptrdata` (and checks BSS `init()` symbol
+     bindings via `.symtab`), tracks prologue register/spill constants for both
+     Std and URL branches, and symbolically executes the actual compiled 1x
+     SIMD instructions for all 6 kernels (`encodeAVX512VBMI`, `encodeAVX2`,
+     `decodeAVX512VBMI`, `decodeAVX2`, `encodeNEON`, `decodeNEON`) in Z3
+     BitVecs (18 proofs total), guarded by 11 targeted assembly mutation tests.
 
 ## Trusted Computing Base (TCB) & Dynamic Testing
 
-These scripts verify the modeled Go algorithms, extracted constants, and bounds;
-they do not formally prove Go compiler lowering or end-to-end machine-code
-equivalence. Compiler lowering and runtime memory safety are covered by dynamic
-regression tests (`base64x_guardpage_linux_amd64_test.go` and
-`base64x_guardpage_linux_arm64_test.go` with `PROT_NONE` guard pages,
+`prove_simd.py` verifies source-extracted algorithms, constants, and loop
+bounds; `verify_asm.py` removes Go compiler lowering of the 1x SIMD kernel
+instructions from the TCB by lifting the actual compiled assembly into Z3.
+Full-function control flow, ABI/stack frames, and runtime memory safety are
+covered by dynamic regression tests (`base64x_guardpage_linux_amd64_test.go`
+and `base64x_guardpage_linux_arm64_test.go` with `PROT_NONE` guard pages,
 sentinel/in-place tests, and `go test -race`) in `.github/workflows/simd.yml`.
 
 ## Local Execution
@@ -53,4 +68,10 @@ sentinel/in-place tests, and `go test -race`) in `.github/workflows/simd.yml`.
 pip install -r verification/requirements.txt
 python3 verification/prove_simd.py
 python3 verification/test_mutations.py
+GOOS=linux GOARCH=amd64 go test -c -o /tmp/base64x_amd64.test .
+GOOS=linux GOARCH=arm64 go test -c -o /tmp/base64x_arm64.test .
+python3 verification/verify_asm.py --arch amd64 --binary /tmp/base64x_amd64.test
+python3 verification/verify_asm.py --arch arm64 --binary /tmp/base64x_arm64.test
+python3 verification/test_asm_mutations.py --arch amd64 --binary /tmp/base64x_amd64.test
+python3 verification/test_asm_mutations.py --arch arm64 --binary /tmp/base64x_arm64.test
 ```
