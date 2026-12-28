@@ -52,7 +52,26 @@ for arc in "${CPU_ARCS[@]}"; do
 
         # Execute asm2asm tool
         python3 $TOOL_DIR/asm2asm.py -r $out_dir/${base_name}.go $asm_file
+
+        # Ensure generated files preserve the !go1.28 build constraint.
+        for gen_file in "$out_dir/${base_name}.go" "$out_dir/${base_name}_subr.go" "$out_dir/${base_name}_text_amd64.go"; do
+            if [ -f "$gen_file" ]; then
+                python3 -c '
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+txt = p.read_text()
+hdr = "//go:build !go1.28 && amd64 && !noasm && !appengine\n\n"
+lines = txt.splitlines(keepends=True)
+while lines and (lines[0].startswith("//go:build") or lines[0].startswith("// +build") or lines[0].strip() == ""):
+    lines.pop(0)
+p.write_text(hdr + "".join(lines))
+' "$gen_file"
+                gofmt -w "$gen_file"
+            fi
+        done
     done
+
+    gofmt -w "$out_dir"/*.go
 
     ((i=i+1))
 

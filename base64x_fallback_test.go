@@ -1,5 +1,4 @@
-//go:build !amd64 || noasm || appengine
-// +build !amd64 noasm appengine
+//go:build (!amd64 && (!arm64 || !go1.28)) || noasm || appengine
 
 /*
  * Copyright 2024 CloudWeGo Authors

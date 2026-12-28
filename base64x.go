@@ -102,7 +102,7 @@ func (self Encoding) EncodedLen(n int) int {
 	if (self & _MODE_RAW) == 0 {
 		return (n + 2) / 3 * 4
 	} else {
-		return (n*8 + 5) / 6
+		return n/3*4 + (n%3*8+5)/6
 	}
 }
 
@@ -154,6 +154,6 @@ func (self Encoding) DecodedLen(n int) int {
 	if (self & _MODE_RAW) == 0 {
 		return n / 4 * 3
 	} else {
-		return n * 6 / 8
+		return n/4*3 + n%4*6/8
 	}
 }
