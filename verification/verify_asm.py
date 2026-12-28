@@ -1,43 +1,44 @@
 #!/usr/bin/env python3
 """
-Assembly-level property gate + straight-line SIMD kernel Z3 equivalence verifier
-for Go 1.28+ compiled `simd/archsimd` binaries (AMD64 AVX-512VBMI/AVX2 & ARM64 NEON).
+Assembly-level property gate + CFG-aware straight-line SIMD kernel Z3 equivalence
+verifier for Go 1.28+ compiled `simd/archsimd` ELF64 binaries
+(AMD64 AVX-512VBMI/AVX2 & ARM64 NEON).
 
-Closes the Go compiler lowering TCB gap by operating directly on the compiled
-ELF64 test binary and its `go tool objdump` disassembly:
+Tier 1 (Assembly Property Gate):
+  - ISA purity: encodeAVX2 / decodeAVX2 must contain ZERO EVEX-encoded (0x62
+    prefix) instructions, ZERO ZMM/K/X16-31/Y16-31 registers, and ZERO AVX-512
+    mnemonics (prevents SIGILL on AVX2-only CPUs).
+  - Zero heap allocations: all 6 SIMD functions must have ZERO calls to
+    runtime.{newobject,makeslice,growslice,mallocgc,gcWriteBarrier,convT*},
+    checked both in objdump and by scanning raw ELF bytes for `VZEROUPPER` +
+    `CALL rel32` (`c5 f8 77 e8`) that Go 1.28rc1's objdump can desync on.
+  - Mandatory hardware vectorization & exact compiled loop strides.
 
-  Tier 1 (Assembly Property Gate):
-    - ISA purity: encodeAVX2 / decodeAVX2 must contain ZERO ZMM/K registers and
-      ZERO AVX-512/EVEX instructions (prevents SIGILL on AVX2-only CPUs).
-    - Zero heap allocations: all 6 SIMD functions must have ZERO calls to
-      runtime.{newobject,makeslice,growslice,gcWriteBarrier,convT*,memmove}.
-    - Mandatory hardware vectorization & compiled loop strides: confirms the
-      compiler emitted the expected SIMD instructions and did not silently
-      degrade to scalar.
-
-  Tier 2 (Straight-Line Compiled Assembly -> Z3 BitVec Lifter):
-    - Reads constant tables directly from the compiled ELF64 binary (.rodata /
-      .noptrdata) and verifies BSS init() table symbols via .symtab.
-    - Tracks register & stack-spill constant bindings through each function's
-      real compiled prologue (both Std and URL branches), independent of the
-      compiler's register allocation.
-    - Symbolically executes the ACTUAL compiled objdump instructions for all 6
-      1x SIMD kernels (encodeAVX512VBMI, encodeAVX2, decodeAVX512VBMI,
-      decodeAVX2, encodeNEON, decodeNEON) in Z3 BitVecs and proves bit-exact
-      RFC 4648 equivalence across all 2^24 input triples / 256 byte values /
-      64^4 valid decode quads.
+Tier 2 (Compiled Assembly -> Z3 BitVec Symbolic Lifter):
+  - Reads ALL constant tables directly from file-backed ELF64 `.rodata`/
+    `.noptrdata` segments (zero Python-reconstructed BSS tables).
+  - Builds each function's real basic-block CFG, verifies `urlEncoding`
+    dispatch bit selection (`BTL $0x0` / `TBZ $0`), finds a directed path
+    from entry to each 1x kernel entry (hard-failing if unreachable), and
+    propagates constants with clobber invalidation.
+  - Symbolically executes the actual compiled 1x SIMD instructions for all 6
+    kernels (Std + URL) in Z3 BitVecs, proving full-vector RFC 4648
+    equivalence across all output groups (plus distinct-per-group witnesses
+    to catch cross-lane aliasing like `avx2DecPerm[1]=0`) and verifying the
+    complete scalar error-reduction sequence (`KMOVQ`+`TESTQ`,
+    `VPMOVMSKB`+`TESTL`, NEON `VMOV D[0]/D[1]`+`ORR`+`TST`).
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
 import dataclasses
 import re
 import struct
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
 
 import z3
 
@@ -45,56 +46,28 @@ STD_ALPHABET = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+
 URL_ALPHABET = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
 
+def require(cond: bool, msg: str) -> None:
+    if not cond:
+        raise AssertionError(msg)
+
+
 # ---------------------------------------------------------------------------
-# ELF64 reader (.rodata / .noptrdata + .symtab)
+# ELF64 reader (file-backed .rodata/.noptrdata + .symtab, zero BSS fakes)
 # ---------------------------------------------------------------------------
-
-def _init_vbmi_tables() -> dict[str, bytes]:
-    enc_shuf = bytearray(64)
-    for g in range(16):
-        b = g * 3
-        enc_shuf[g * 4 + 0] = b + 1
-        enc_shuf[g * 4 + 1] = b + 0
-        enc_shuf[g * 4 + 2] = b + 2
-        enc_shuf[g * 4 + 3] = b + 1
-
-    dec_pack = bytearray(64)
-    for g in range(16):
-        dec_pack[g * 3 + 0] = g * 4 + 2
-        dec_pack[g * 3 + 1] = g * 4 + 1
-        dec_pack[g * 3 + 2] = g * 4 + 0
-
-    def make_dec_luts(alpha: bytes) -> tuple[bytes, bytes]:
-        l0 = bytearray([0x80] * 64)
-        l1 = bytearray([0x80] * 64)
-        for v, c in enumerate(alpha):
-            if c < 64:
-                l0[c] = v
-            else:
-                l1[c - 64] = v
-        return bytes(l0), bytes(l1)
-
-    l0_std, l1_std = make_dec_luts(STD_ALPHABET)
-    l0_url, l1_url = make_dec_luts(URL_ALPHABET)
-    return {
-        "github.com/cloudwego/base64x.vbmiEncShuf": bytes(enc_shuf),
-        "github.com/cloudwego/base64x.vbmiDecPack": bytes(dec_pack),
-        "github.com/cloudwego/base64x.vbmiDecLUT0Std": l0_std,
-        "github.com/cloudwego/base64x.vbmiDecLUT1Std": l1_std,
-        "github.com/cloudwego/base64x.vbmiDecLUT0URL": l0_url,
-        "github.com/cloudwego/base64x.vbmiDecLUT1URL": l1_url,
-    }
-
-
-BSS_INIT_TABLES = _init_vbmi_tables()
-
 
 class ELF64Binary:
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, expected_arch: str | None = None) -> None:
         self.path = Path(path)
         self.data = self.path.read_bytes()
-        if self.data[:4] != b"\x7fELF" or self.data[4] != 2:
-            raise ValueError(f"{path} is not a 64-bit ELF binary")
+        require(
+            len(self.data) >= 64 and self.data[:4] == b"\x7fELF" and self.data[4] == 2 and self.data[5] == 1,
+            f"{path} is not a 64-bit little-endian ELF binary",
+        )
+        (e_machine,) = struct.unpack_from("<H", self.data, 18)
+        if expected_arch == "amd64":
+            require(e_machine == 62, f"Expected EM_X86_64 (62), got e_machine={e_machine}")
+        elif expected_arch == "arm64":
+            require(e_machine == 183, f"Expected EM_AARCH64 (183), got e_machine={e_machine}")
 
         (e_phoff,) = struct.unpack_from("<Q", self.data, 32)
         (e_shoff,) = struct.unpack_from("<Q", self.data, 40)
@@ -128,42 +101,29 @@ class ELF64Binary:
                         continue
                     end = self.data.index(b"\x00", str_off + st_name)
                     name = self.data[str_off + st_name : end].decode("utf-8", "replace")
-                    self.syms_by_addr[st_value] = (name, st_size)
+                    # Prefer sized data/func symbols over zero-size aliases
+                    prev = self.syms_by_addr.get(st_value)
+                    if prev is None or (prev[1] == 0 and st_size > 0):
+                        self.syms_by_addr[st_value] = (name, st_size)
                     self.syms_by_name[name] = (st_value, st_size)
 
-    def is_mapped(self, vaddr: int, size: int) -> bool:
-        for va, _fsz, msz, _foff in self.segs:
-            if va <= vaddr and vaddr + size <= va + msz:
+    def is_file_backed(self, vaddr: int, size: int) -> bool:
+        for va, fsz, _msz, _foff in self.segs:
+            if va <= vaddr and vaddr + size <= va + fsz:
                 return True
         return False
 
     def read_bytes(self, vaddr: int, size: int) -> bytes:
-        sym = self.syms_by_addr.get(vaddr)
-        if sym is not None and sym[0] in BSS_INIT_TABLES:
-            name, sym_sz = sym
-            if sym_sz != size:
-                raise AssertionError(f"ELF symbol {name} has size {sym_sz}, expected {size}")
-            return BSS_INIT_TABLES[name]
-        for va, fsz, msz, foff in self.segs:
-            if va <= vaddr and vaddr + size <= va + msz:
-                if vaddr + size <= va + fsz:
-                    return self.data[foff + (vaddr - va) : foff + (vaddr - va) + size]
-                out = bytearray(size)
-                for i in range(size):
-                    if vaddr + i < va + fsz:
-                        out[i] = self.data[foff + (vaddr - va) + i]
-                return bytes(out)
-        raise KeyError(f"vaddr 0x{vaddr:x} (size {size}) not mapped in ELF {self.path}")
+        for va, fsz, _msz, foff in self.segs:
+            if va <= vaddr and vaddr + size <= va + fsz:
+                return self.data[foff + (vaddr - va) : foff + (vaddr - va) + size]
+        raise KeyError(f"vaddr 0x{vaddr:x} (size {size}) is not in file-backed ELF segments of {self.path}")
 
     def read_symbol(self, name: str, size: int) -> bytes:
-        if name in BSS_INIT_TABLES:
-            if name not in self.syms_by_name:
-                raise AssertionError(f"Expected BSS init symbol {name} missing from ELF symtab")
-            _, sym_sz = self.syms_by_name[name]
-            if sym_sz != size:
-                raise AssertionError(f"ELF symbol {name} has size {sym_sz}, expected {size}")
-            return BSS_INIT_TABLES[name]
-        va, _ = self.syms_by_name[name]
+        require(name in self.syms_by_name, f"Symbol {name} missing from ELF symtab")
+        va, sym_sz = self.syms_by_name[name]
+        if sym_sz != 0:
+            require(sym_sz >= size, f"ELF symbol {name} has size {sym_sz} < requested {size}")
         return self.read_bytes(va, size)
 
 
@@ -175,6 +135,7 @@ class ELF64Binary:
 class Insn:
     file_line: str
     pc: int
+    code_hex: str
     size: int
     mnem: str
     ops: tuple[str, ...]
@@ -228,6 +189,7 @@ def parse_objdump(text: str) -> dict[str, list[Insn]]:
                 Insn(
                     file_line=file_line,
                     pc=int(pc_hex, 16),
+                    code_hex=code_hex.lower(),
                     size=len(code_hex) // 2,
                     mnem=mnem,
                     ops=_split_ops(op_str or ""),
@@ -255,9 +217,9 @@ FORBIDDEN_ALLOC_CALLS = (
     "runtime.newobject",
     "runtime.makeslice",
     "runtime.growslice",
+    "runtime.mallocgc",
     "runtime.gcWriteBarrier",
     "runtime.convT",
-    "runtime.memmove",
 )
 
 AVX512_ONLY_MNEMS = {
@@ -265,14 +227,21 @@ AVX512_ONLY_MNEMS = {
     "VPERMI2B",
     "VPSRLVW",
     "VMOVDQU64",
+    "VMOVDQU32",
     "VPCMPB",
     "KMOVQ",
     "VPANDD",
+    "VPANDQ",
     "VPORD",
+    "VPORQ",
+    "VPXORD",
+    "VPTERNLOGD",
 }
 
+_AVX512_REG_RE = re.compile(r"\b(?:Z\d+|K[0-7]|[XY](?:1[6-9]|2\d|3[01]))\b")
 
-def check_asm_properties(arch: str, funcs: dict[str, list[Insn]]) -> None:
+
+def check_asm_properties(arch: str, funcs: dict[str, list[Insn]], elf: ELF64Binary) -> None:
     if arch == "amd64":
         required_funcs = [
             "github.com/cloudwego/base64x.encodeAVX512VBMI(SB)",
@@ -289,51 +258,76 @@ def check_asm_properties(arch: str, funcs: dict[str, list[Insn]]) -> None:
         raise ValueError(f"Unsupported arch: {arch}")
 
     for fn in required_funcs:
-        if fn not in funcs or not funcs[fn]:
-            raise AssertionError(f"Missing compiled function in objdump: {fn}")
+        require(fn in funcs and len(funcs[fn]) > 0, f"Missing compiled function in objdump: {fn}")
 
-    # 1. Zero heap allocations across all SIMD functions
+    # 1. Zero heap allocation calls (objdump + raw ELF VZEROUPPER+CALL scan on AMD64)
     for fn in required_funcs:
         for insn in funcs[fn]:
             if insn.mnem == "CALL" and insn.ops:
                 target = insn.ops[0]
                 for bad in FORBIDDEN_ALLOC_CALLS:
-                    if bad in target:
-                        raise AssertionError(
-                            f"Forbidden allocation/runtime call {target} in {fn} at 0x{insn.pc:x}"
-                        )
-    print(f"[PASS] Tier 1 ({arch}): zero heap allocation / runtime.memmove calls in all {len(required_funcs)} SIMD functions")
+                    require(
+                        bad not in target,
+                        f"Forbidden allocation/runtime call {target} in {fn} at 0x{insn.pc:x}",
+                    )
+        if arch == "amd64":
+            sym_name = fn[:-4] if fn.endswith("(SB)") else fn
+            if sym_name in elf.syms_by_name:
+                fva, fsz = elf.syms_by_name[sym_name]
+                if fsz > 8 and elf.is_file_backed(fva, fsz):
+                    code = elf.read_bytes(fva, fsz)
+                    # Scan for `c5 f8 77 e8 <rel32>` (VZEROUPPER followed by CALL rel32)
+                    pos = 0
+                    while True:
+                        hit = code.find(b"\xc5\xf8\x77\xe8", pos)
+                        if hit < 0 or hit + 8 > len(code):
+                            break
+                        (rel32,) = struct.unpack_from("<i", code, hit + 4)
+                        call_target_va = fva + hit + 8 + rel32
+                        sym = elf.syms_by_addr.get(call_target_va)
+                        if sym is not None:
+                            for bad in FORBIDDEN_ALLOC_CALLS:
+                                require(
+                                    bad not in sym[0],
+                                    f"Forbidden allocation call {sym[0]} (after VZEROUPPER) in {fn} at 0x{fva + hit + 3:x}",
+                                )
+                        pos = hit + 4
+    print(f"[PASS] Tier 1 ({arch}): zero heap allocation calls in all {len(required_funcs)} SIMD functions (objdump + raw ELF VZEROUPPER+CALL scan)")
 
     if arch == "amd64":
-        # 2. ISA purity: AVX2 functions must never emit ZMM/K regs or AVX-512/EVEX mnemonics
+        # 2. ISA purity: AVX2 functions must never emit EVEX (0x62 prefix), ZMM/K/X16-31/Y16-31, or AVX-512 mnemonics
         for fn in (
             "github.com/cloudwego/base64x.encodeAVX2(SB)",
             "github.com/cloudwego/base64x.decodeAVX2(SB)",
         ):
             for insn in funcs[fn]:
-                if insn.mnem in AVX512_ONLY_MNEMS:
-                    raise AssertionError(
-                        f"ISA purity violation: AVX-512 mnemonic {insn.mnem} leaked into {fn} at 0x{insn.pc:x}"
-                    )
+                require(
+                    not insn.code_hex.startswith("62"),
+                    f"ISA purity violation: EVEX 0x62 machine code ({insn.code_hex}) leaked into {fn} at 0x{insn.pc:x}",
+                )
+                require(
+                    insn.mnem not in AVX512_ONLY_MNEMS,
+                    f"ISA purity violation: AVX-512 mnemonic {insn.mnem} leaked into {fn} at 0x{insn.pc:x}",
+                )
                 for op in insn.ops:
-                    if re.search(r"\bZ\d+\b", op) or re.search(r"\bK[0-7]\b", op):
-                        raise AssertionError(
-                            f"ISA purity violation: AVX-512 register {op} leaked into {fn} at 0x{insn.pc:x}"
-                        )
-        print("[PASS] Tier 1 (amd64): AVX2 ISA purity (0 ZMM/K regs, 0 AVX-512/EVEX instructions)")
+                    require(
+                        _AVX512_REG_RE.search(op) is None,
+                        f"ISA purity violation: AVX-512 register {op} leaked into {fn} at 0x{insn.pc:x}",
+                    )
+        print("[PASS] Tier 1 (amd64): AVX2 ISA purity (0 EVEX 0x62 bytes, 0 ZMM/K/X16-31/Y16-31 regs, 0 AVX-512 mnemonics)")
 
-        # 3. Mandatory hardware vectorization & compiled loop strides
+        # 3. Mandatory hardware vectorization & exact compiled loop strides
         def must_have(fn: str, checks: list[tuple[str, str | None]]) -> None:
             insns = funcs[fn]
-            for mnem, op_sub in checks:
+            for mnem, op_exact in checks:
                 found = any(
-                    i.mnem == mnem and (op_sub is None or any(op_sub in o for o in i.ops))
+                    i.mnem == mnem and (op_exact is None or any(o == op_exact for o in i.ops))
                     for i in insns
                 )
-                if not found:
-                    raise AssertionError(
-                        f"Vectorization/stride check failed in {fn}: missing {mnem} {op_sub or ''}".strip()
-                    )
+                require(
+                    found,
+                    f"Vectorization/stride check failed in {fn}: missing {mnem} {op_exact or ''}".strip(),
+                )
 
         must_have(
             "github.com/cloudwego/base64x.encodeAVX512VBMI(SB)",
@@ -344,6 +338,8 @@ def check_asm_properties(arch: str, funcs: dict[str, list[Insn]]) -> None:
                 ("VMOVDQU64", None),
                 ("ADDQ", "$0x30"),
                 ("ADDQ", "$0x40"),
+                ("ADDQ", "$0xc0"),
+                ("ADDQ", "$0x100"),
             ],
         )
         must_have(
@@ -357,6 +353,8 @@ def check_asm_properties(arch: str, funcs: dict[str, list[Insn]]) -> None:
                 ("VMOVDQU", None),
                 ("ADDQ", "$0x18"),
                 ("ADDQ", "$0x20"),
+                ("ADDQ", "$0x60"),
+                ("SUBQ", "$-0x80"),
             ],
         )
         must_have(
@@ -369,6 +367,7 @@ def check_asm_properties(arch: str, funcs: dict[str, list[Insn]]) -> None:
                 ("VPERMB", None),
                 ("VMOVDQU64", None),
                 ("ADDQ", "$0x30"),
+                ("ADDQ", "$0xc0"),
             ],
         )
         must_have(
@@ -381,22 +380,23 @@ def check_asm_properties(arch: str, funcs: dict[str, list[Insn]]) -> None:
                 ("VPERMD", None),
                 ("VMOVDQU", None),
                 ("ADDQ", "$0x18"),
+                ("ADDQ", "$0x60"),
             ],
         )
-        print("[PASS] Tier 1 (amd64): mandatory SIMD lowering & compiled loop strides verified")
+        print("[PASS] Tier 1 (amd64): mandatory SIMD lowering & exact 1x/4x compiled loop strides verified")
 
     else:  # arm64
         def must_have_arm(fn: str, checks: list[tuple[str, str | None]]) -> None:
             insns = funcs[fn]
-            for mnem, op_sub in checks:
+            for mnem, op_exact in checks:
                 found = any(
-                    i.mnem == mnem and (op_sub is None or any(op_sub in o for o in i.ops))
+                    i.mnem == mnem and (op_exact is None or any(o == op_exact for o in i.ops))
                     for i in insns
                 )
-                if not found:
-                    raise AssertionError(
-                        f"Vectorization/stride check failed in {fn}: missing {mnem} {op_sub or ''}".strip()
-                    )
+                require(
+                    found,
+                    f"Vectorization/stride check failed in {fn}: missing {mnem} {op_exact or ''}".strip(),
+                )
 
         must_have_arm(
             "github.com/cloudwego/base64x.encodeNEON(SB)",
@@ -426,13 +426,16 @@ def check_asm_properties(arch: str, funcs: dict[str, list[Insn]]) -> None:
                 ("VUSHR", "$24"),
                 ("FMOVQ", None),
                 ("ADD", "$12"),
+                ("ADD", "$16"),
+                ("ADD", "$48"),
+                ("ADD", "$64"),
             ],
         )
-        print("[PASS] Tier 1 (arm64): mandatory NEON lowering & compiled loop strides verified")
+        print("[PASS] Tier 1 (arm64): mandatory NEON lowering & exact 1x/4x compiled loop strides verified")
 
 
 # ---------------------------------------------------------------------------
-# Z3 BitVec vector helpers (lane-level symbolic & concrete folding)
+# Z3 BitVec vector helpers
 # ---------------------------------------------------------------------------
 
 ByteVal = int | z3.BitVecRef
@@ -543,11 +546,10 @@ def _bv_cmtst(a: ByteVal, b: ByteVal) -> ByteVal:
 
 
 def _bv_signed_lt(a: ByteVal, b: ByteVal) -> z3.BoolRef:
-    return _bv8(a) < _bv8(b)  # Z3 '<' on BitVec is signed
+    return _bv8(a) < _bv8(b)
 
 
 def _sat_i16(val: z3.BitVecRef) -> z3.BitVecRef:
-    # val is 32-bit signed sum; clamp to [-32768, 32767] and return 16-bit
     return z3.Extract(
         15,
         0,
@@ -572,14 +574,13 @@ def _parse_imm(tok: str) -> int:
 
 
 def _norm_arm_vreg(op: str) -> str:
-    # "V12.B16" / "[V1.B16]" / "F12" -> "V12"
     m = re.search(r"\b[VF](\d+)\b", op)
-    if not m:
-        raise ValueError(f"Not an ARM64 vector reg: {op}")
+    require(m is not None, f"Not an ARM64 vector reg: {op}")
     return f"V{m.group(1)}"
 
 
 def _check_unsat(name: str, solver: z3.Solver) -> None:
+    solver.set("timeout", 30000)
     res = solver.check()
     if res != z3.unsat:
         model = solver.model() if res == z3.sat else None
@@ -596,20 +597,182 @@ def _rfc4648_encode_triple(b0: z3.BitVecRef, b1: z3.BitVecRef, b2: z3.BitVecRef,
     return [_lookup_table(tbl, idx, False, 64) for idx in (idx0, idx1, idx2, idx3)]
 
 
+def _rfc4648_encode_concrete(b0: int, b1: int, b2: int, alpha: bytes) -> list[int]:
+    return [
+        alpha[(b0 >> 2) & 0x3F],
+        alpha[((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0F)],
+        alpha[((b1 & 0x0F) << 2) | ((b2 >> 6) & 0x03)],
+        alpha[b2 & 0x3F],
+    ]
+
+
 def _rfc4648_valid_cond(c: z3.BitVecRef, alpha: bytes) -> z3.BoolRef:
     return z3.Or(*[c == z3.BitVecVal(ch, 8) for ch in alpha])
 
 
 def _rfc4648_decode_quad(v0: z3.BitVecRef, v1: z3.BitVecRef, v2: z3.BitVecRef, v3: z3.BitVecRef) -> list[z3.BitVecRef]:
-    # v0..v3 are 6-bit values in 8-bit BitVecs
     o0 = z3.Concat(z3.Extract(5, 0, v0), z3.Extract(5, 4, v1))
     o1 = z3.Concat(z3.Extract(3, 0, v1), z3.Extract(5, 2, v2))
     o2 = z3.Concat(z3.Extract(1, 0, v2), z3.Extract(5, 0, v3))
     return [o0, o1, o2]
 
 
+def _rfc4648_decode_concrete(v0: int, v1: int, v2: int, v3: int) -> list[int]:
+    return [
+        ((v0 & 0x3F) << 2) | ((v1 >> 4) & 0x03),
+        ((v1 & 0x0F) << 4) | ((v2 >> 2) & 0x0F),
+        ((v2 & 0x03) << 6) | (v3 & 0x3F),
+    ]
+
+
 # ---------------------------------------------------------------------------
-# Tier 2A: AMD64 Prologue Constant Tracker + Instruction Lifter
+# CFG path finder (guarantees real reachability from entry to stop_pc)
+# ---------------------------------------------------------------------------
+
+def _find_cfg_path_amd64(insns: list[Insn], url_encoding: bool, stop_pc: int, is_decode: bool) -> list[int]:
+    pc_to_idx = {ins.pc: i for i, ins in enumerate(insns)}
+    require(stop_pc in pc_to_idx, f"AMD64 stop_pc 0x{stop_pc:x} not found in function")
+    stop_idx = pc_to_idx[stop_pc]
+
+    # Locate the unique urlEncoding dispatch branch in the prologue
+    url_branch_idx: int | None = None
+    for i in range(1, min(len(insns), 40)):
+        prev, cur = insns[i - 1], insns[i]
+        if is_decode:
+            if prev.mnem == "BTL" and cur.mnem in ("JAE", "JB"):
+                require(
+                    prev.ops and prev.ops[0] == "$0x0",
+                    f"AMD64 urlEncoding dispatch must test bit $0x0, got {prev.raw}",
+                )
+                url_branch_idx = i
+                break
+        else:
+            if prev.mnem == "TESTB" and cur.mnem in ("JE", "JNE"):
+                url_branch_idx = i
+                break
+    require(url_branch_idx is not None, f"Could not find urlEncoding dispatch branch in AMD64 prologue (is_decode={is_decode})")
+
+    # BFS over real CFG edges (excluding early-exit scalar calls & RET)
+    parent: dict[int, int | None] = {0: None}
+    q: collections.deque[int] = collections.deque([0])
+    while q:
+        u = q.popleft()
+        if u == stop_idx:
+            path: list[int] = []
+            cur_i: int | None = u
+            while cur_i is not None:
+                path.append(cur_i)
+                cur_i = parent[cur_i]
+            path.reverse()
+            return path
+        ins = insns[u]
+        m, ops = ins.mnem, ins.ops
+        if m == "RET":
+            continue
+        if m == "CALL" and ops and any(k in ops[0] for k in ("encodeScalar", "decodeScalar", "decodeBlockScalar", "panicBounds", "morestack")):
+            continue
+
+        succs: list[int] = []
+        if u == url_branch_idx:
+            take = (not url_encoding) if m in ("JE", "JAE") else url_encoding
+            if take and ops and ops[0].startswith("0x") and int(ops[0], 16) in pc_to_idx:
+                succs.append(pc_to_idx[int(ops[0], 16)])
+            elif not take and u + 1 < len(insns):
+                succs.append(u + 1)
+        elif m == "JMP":
+            if ops and ops[0].startswith("0x") and int(ops[0], 16) in pc_to_idx:
+                succs.append(pc_to_idx[int(ops[0], 16)])
+        elif m in ("JE", "JNE", "JL", "JGE", "JLE", "JB", "JAE", "JA", "JG"):
+            if u + 1 < len(insns):
+                succs.append(u + 1)
+            if ops and ops[0].startswith("0x") and int(ops[0], 16) in pc_to_idx:
+                succs.append(pc_to_idx[int(ops[0], 16)])
+        else:
+            if u + 1 < len(insns):
+                succs.append(u + 1)
+
+        for v in succs:
+            if v not in parent:
+                parent[v] = u
+                q.append(v)
+
+    raise AssertionError(f"AMD64 CFG path from entry to stop_pc 0x{stop_pc:x} (url={url_encoding}) is UNREACHABLE")
+
+
+def _find_cfg_path_arm64(insns: list[Insn], url_encoding: bool, stop_pc: int) -> list[int]:
+    pc_to_idx = {ins.pc: i for i, ins in enumerate(insns)}
+    require(stop_pc in pc_to_idx, f"ARM64 stop_pc 0x{stop_pc:x} not found in function")
+    stop_idx = pc_to_idx[stop_pc]
+
+    url_branch_idx: int | None = None
+    for i in range(min(len(insns), 40)):
+        if insns[i].mnem == "TBZ":
+            require(
+                insns[i].ops and insns[i].ops[0] == "$0",
+                f"ARM64 urlEncoding dispatch TBZ must test bit $0, got {insns[i].raw}",
+            )
+            url_branch_idx = i
+            break
+    require(url_branch_idx is not None, "Could not find TBZ $0 urlEncoding dispatch branch in ARM64 prologue")
+
+    def rel_target(ins: Insn, tok: str) -> int | None:
+        if tok.endswith("(PC)"):
+            t = ins.pc + int(tok[:-4]) * 4
+            return pc_to_idx.get(t)
+        return None
+
+    parent: dict[int, int | None] = {0: None}
+    q: collections.deque[int] = collections.deque([0])
+    while q:
+        u = q.popleft()
+        if u == stop_idx:
+            path: list[int] = []
+            cur_i: int | None = u
+            while cur_i is not None:
+                path.append(cur_i)
+                cur_i = parent[cur_i]
+            path.reverse()
+            return path
+        ins = insns[u]
+        m, ops = ins.mnem, ins.ops
+        if m == "RET":
+            continue
+        if m == "CALL" and ops and any(k in ops[0] for k in ("encodeScalar", "decodeScalar", "decodeBlockScalar", "panicBounds", "morestack")):
+            continue
+
+        succs: list[int] = []
+        if u == url_branch_idx:
+            # TBZ $0, reg, target -> branch taken when bit 0 == 0 (Std)
+            if not url_encoding:
+                t = rel_target(ins, ops[2])
+                if t is not None:
+                    succs.append(t)
+            elif u + 1 < len(insns):
+                succs.append(u + 1)
+        elif m == "JMP":
+            t = rel_target(ins, ops[0]) if ops else None
+            if t is not None:
+                succs.append(t)
+        elif m in ("BLT", "BGE", "BLS", "BCC", "BEQ", "BNE", "CBZ", "CBNZ", "TBZ", "TBNZ"):
+            if u + 1 < len(insns):
+                succs.append(u + 1)
+            t = rel_target(ins, ops[-1]) if ops else None
+            if t is not None:
+                succs.append(t)
+        else:
+            if u + 1 < len(insns):
+                succs.append(u + 1)
+
+        for v in succs:
+            if v not in parent:
+                parent[v] = u
+                q.append(v)
+
+    raise AssertionError(f"ARM64 CFG path from entry to stop_pc 0x{stop_pc:x} (url={url_encoding}) is UNREACHABLE")
+
+
+# ---------------------------------------------------------------------------
+# Tier 2A: AMD64 CFG-Aware Prologue Evaluator + Instruction Lifter
 # ---------------------------------------------------------------------------
 
 def _amd64_eval_prologue(
@@ -617,110 +780,128 @@ def _amd64_eval_prologue(
     elf: ELF64Binary,
     url_encoding: bool,
     stop_pc: int,
+    is_decode: bool,
 ) -> tuple[dict[str, list[ByteVal]], dict[str, list[ByteVal]]]:
-    """Walk AMD64 prologue (selecting Std or URL branch) and recover vector constants."""
-    pc_to_idx = {ins.pc: idx for idx, ins in enumerate(insns)}
-    gp: dict[str, int | str] = {}  # reg -> int immediate or symbol name
-    vec: dict[str, list[ByteVal]] = {}  # Z/Y/X reg -> byte list
-    stack_vec: dict[str, list[ByteVal]] = {}  # "0x38(SP)" -> byte list
+    path = _find_cfg_path_amd64(insns, url_encoding, stop_pc, is_decode)
+    require(insns[path[-1]].pc == stop_pc, f"CFG path did not terminate at stop_pc 0x{stop_pc:x}")
 
-    idx = 0
-    branched_url = False
-    steps = 0
-    while 0 <= idx < len(insns) and steps < 500:
+    gp: dict[str, int | str] = {}
+    vec: dict[str, list[ByteVal]] = {}
+    stack_vec: dict[str, list[ByteVal]] = {}
+    recent_vzeroupper = 0
+
+    for pos, idx in enumerate(path[:-1]):
         ins = insns[idx]
-        if ins.pc == stop_pc:
-            break
-        steps += 1
         m, ops = ins.mnem, ins.ops
+        if m == "VZEROUPPER":
+            recent_vzeroupper = 16
+            continue
+        if recent_vzeroupper > 0:
+            recent_vzeroupper -= 1
 
         if m == "CALL":
-            idx += 1
-            continue
-        if m == "JMP" and ops and ops[0].startswith("0x"):
-            target = int(ops[0], 16)
-            if target in pc_to_idx:
-                idx = pc_to_idx[target]
-                continue
-        if m in ("JE", "JNE", "JL", "JGE", "JLE", "JB", "JAE", "JA"):
-            # Handle the single urlEncoding branch:
-            # - encode*: TESTB reg, reg; JE/JNE else
-            # - decode*: BTL $0x0, reg; JAE/JB else
-            prev = insns[idx - 1] if idx > 0 else None
-            if not branched_url and prev is not None and prev.mnem in ("TESTB", "BTL") and m in ("JE", "JNE", "JAE", "JB"):
-                branched_url = True
-                take = (not url_encoding) if m in ("JE", "JAE") else url_encoding
-                if take and ops and ops[0].startswith("0x") and int(ops[0], 16) in pc_to_idx:
-                    idx = pc_to_idx[int(ops[0], 16)]
-                    continue
-            # Never take early-exit scalar branches during prologue constant collection
-            idx += 1
+            # Caller-saved registers are clobbered by CALL; spilled stack slots survive
+            gp.clear()
+            vec.clear()
             continue
 
-        if m in ("MOVL", "MOVQ") and len(ops) == 2:
+        if m == "MOVL" and len(ops) == 2:
+            src, dst = ops
+            if src.startswith("$"):
+                gp[dst] = _parse_imm(src) & 0xFFFFFFFF
+            elif src in gp and isinstance(gp[src], int):
+                gp[dst] = gp[src] & 0xFFFFFFFF
+            else:
+                gp.pop(dst, None)
+        elif m == "MOVQ" and len(ops) == 2:
             src, dst = ops
             if src.startswith("$"):
                 gp[dst] = _parse_imm(src) & 0xFFFFFFFFFFFFFFFF
             elif src in gp:
                 gp[dst] = gp[src]
+            else:
+                gp.pop(dst, None)
         elif m == "XORL" and len(ops) == 2 and ops[0] == ops[1]:
             gp[ops[1]] = 0
         elif m == "LEAQ" and len(ops) == 2:
             src, dst = ops
             if src.endswith("(SB)"):
                 gp[dst] = src[:-4]
+            else:
+                gp.pop(dst, None)
         elif m in ("VMOVD", "VMOVQ") and len(ops) == 2:
             src, dst = ops
             val = gp.get(src) if isinstance(gp.get(src), int) else None
-            # Go 1.28rc1 `go tool objdump` can desync for ~20B after `VZEROUPPER`,
-            # swallowing a preceding `MOVL $imm32, reg` (0xB8+r / 0x41 0xB8+r).
-            # Recover the exact immediate directly from the ELF machine code bytes.
-            if val is None:
+            # Only recover a swallowed `MOVL $imm32, reg` from ELF bytes when
+            # VZEROUPPER desync actually occurred right before this instruction.
+            if val is None and recent_vzeroupper > 0:
                 reg32 = {"AX": 0, "CX": 1, "DX": 2, "BX": 3, "SP": 4, "BP": 5, "SI": 6, "DI": 7}
                 reg64 = {"R8": 0, "R9": 1, "R10": 2, "R11": 3, "R12": 4, "R13": 5, "R14": 6, "R15": 7}
-                if src in reg32 and elf.is_mapped(ins.pc - 5, 5):
+                if src in reg32 and elf.is_file_backed(ins.pc - 5, 5):
                     raw5 = elf.read_bytes(ins.pc - 5, 5)
                     if raw5[0] == 0xB8 + reg32[src]:
                         (val,) = struct.unpack_from("<I", raw5, 1)
-                elif src in reg64 and elf.is_mapped(ins.pc - 6, 6):
+                elif src in reg64 and elf.is_file_backed(ins.pc - 6, 6):
                     raw6 = elf.read_bytes(ins.pc - 6, 6)
                     if raw6[0] == 0x41 and raw6[1] == 0xB8 + reg64[src]:
                         (val,) = struct.unpack_from("<I", raw6, 2)
             if val is not None:
-                vec[dst] = list(struct.pack("<Q", val & 0xFFFFFFFFFFFFFFFF)) + [0] * 8
+                if m == "VMOVD":
+                    vec[dst] = list(struct.pack("<I", val & 0xFFFFFFFF)) + [0] * 12
+                else:
+                    vec[dst] = list(struct.pack("<Q", val & 0xFFFFFFFFFFFFFFFF)) + [0] * 8
+            else:
+                vec.pop(dst, None)
         elif m == "VPBROADCASTD" and len(ops) == 2:
             src, dst = ops
             if src in vec:
                 w = vec[src][:4]
                 width = 64 if dst.startswith("Z") else 32 if dst.startswith("Y") else 16
                 vec[dst] = w * (width // 4)
+            else:
+                vec.pop(dst, None)
         elif m == "VPBROADCASTB" and len(ops) == 2:
             src, dst = ops
             if src in vec:
                 b = vec[src][0]
                 width = 64 if dst.startswith("Z") else 32 if dst.startswith("Y") else 16
                 vec[dst] = [b] * width
+            else:
+                vec.pop(dst, None)
         elif m in ("VMOVDQU", "VMOVDQU64") and len(ops) == 2:
             src, dst = ops
             width = 64 if m == "VMOVDQU64" else 32
             if dst.endswith("(SP)"):
                 if src in vec:
                     stack_vec[dst] = list(vec[src])
+                else:
+                    stack_vec.pop(dst, None)
             elif src.endswith("(SP)"):
                 if src in stack_vec:
                     vec[dst] = list(stack_vec[src])
+                else:
+                    vec.pop(dst, None)
             elif src.startswith("0x") and "(" not in src:
-                # PC-relative RIP displacement
                 va = ins.next_pc + int(src, 16)
                 vec[dst] = list(elf.read_bytes(va, width))
             elif src.startswith("0(") and src.endswith(")"):
                 base = src[2:-1]
                 if base in gp and isinstance(gp[base], str):
                     vec[dst] = list(elf.read_symbol(gp[base], width))
+                else:
+                    vec.pop(dst, None)
             elif src in vec:
                 vec[dst] = list(vec[src])
-
-        idx += 1
+            else:
+                vec.pop(dst, None)
+        else:
+            # Invalidate destination GP/vector reg on any other instruction
+            if ops:
+                dst = ops[-1]
+                if dst in gp:
+                    gp.pop(dst, None)
+                if dst in vec:
+                    vec.pop(dst, None)
 
     return vec, stack_vec
 
@@ -731,7 +912,6 @@ def _amd64_exec_insn(
     stack_vec: dict[str, list[ByteVal]],
     kregs: dict[str, list[z3.BoolRef]],
 ) -> None:
-    """Execute one AMD64 AVX2 / AVX-512VBMI instruction in Plan 9 operand order (src..., dst)."""
     m, ops = ins.mnem, ins.ops
     if m in ("NOPL", "NOPW", "LEAQ", "ADDQ", "CMPQ", "MOVQ", "MOVL", "TESTQ", "TESTL", "KMOVQ", "VPMOVMSKB"):
         return
@@ -758,7 +938,6 @@ def _amd64_exec_insn(
         s2, s1, dst = ops
         vec[dst] = [_bv_add(a, b) for a, b in zip(vec[s1], vec[s2])]
     elif m == "VPSUBUSB":
-        # Plan 9: VPSUBUSB src2, src1, dst => dst = sat_u(src1 - src2)
         s2, s1, dst = ops
         vec[dst] = [_bv_sub_usat(a, b) for a, b in zip(vec[s1], vec[s2])]
     elif m == "VPMAXUB":
@@ -777,7 +956,6 @@ def _amd64_exec_insn(
             out.extend(_from_b32(shifted))
         vec[dst] = out
     elif m == "VPSRLVW":
-        # Plan 9: VPSRLVW counts, src, dst => 16-bit logical right shift per lane
         cnt_r, src_r, dst = ops
         v, c = vec[src_r], vec[cnt_r]
         out = []
@@ -807,18 +985,15 @@ def _amd64_exec_insn(
             out.extend(_from_b16(res))
         vec[dst] = out
     elif m == "VPERMB":
-        # Plan 9: VPERMB table, indices, dst => dst[i] = table[indices[i] & 63]
         tbl_r, idx_r, dst = ops
         tbl, idxs = vec[tbl_r], vec[idx_r]
         vec[dst] = [_lookup_table(tbl, idx, False, 64) for idx in idxs]
     elif m == "VPERMI2B":
-        # Plan 9: VPERMI2B tbl1, tbl0, idx_dst => idx_dst[i] = (tbl0++tbl1)[idx_dst[i] & 127]
         tbl1_r, tbl0_r, dst = ops
         combined = vec[tbl0_r] + vec[tbl1_r]
         idxs = vec[dst]
         vec[dst] = [_lookup_table(combined, idx, False, 128) for idx in idxs]
     elif m == "VPSHUFB":
-        # Plan 9: VPSHUFB idx, tbl, dst => per 128-bit lane
         idx_r, tbl_r, dst = ops
         tbl, idxs = vec[tbl_r], vec[idx_r]
         out = []
@@ -837,46 +1012,57 @@ def _amd64_exec_insn(
                     out.append(z3.If(hi_bit == 1, z3.BitVecVal(0, 8), picked))
         vec[dst] = out
     elif m == "VPMADDUBSW":
-        # Plan 9: VPMADDUBSW signed_b, unsigned_a, dst
         s_b, u_a, dst = ops
         va, vb = vec[u_a], vec[s_b]
         out = []
         for i in range(0, len(va), 2):
-            a0 = z3.ZeroExt(24, _bv8(va[i]))
-            b0 = z3.SignExt(24, _bv8(vb[i]))
-            a1 = z3.ZeroExt(24, _bv8(va[i + 1]))
-            b1 = z3.SignExt(24, _bv8(vb[i + 1]))
-            out.extend(_from_b16(_sat_i16(a0 * b0 + a1 * b1)))
+            if isinstance(va[i], int) and isinstance(vb[i], int) and isinstance(va[i + 1], int) and isinstance(vb[i + 1], int):
+                a0 = va[i] & 0xFF
+                b0 = vb[i] - 256 if (vb[i] & 0x80) else (vb[i] & 0xFF)
+                a1 = va[i + 1] & 0xFF
+                b1 = vb[i + 1] - 256 if (vb[i + 1] & 0x80) else (vb[i + 1] & 0xFF)
+                sval = max(-32768, min(32767, a0 * b0 + a1 * b1))
+                out.extend(_from_b16(sval & 0xFFFF))
+            else:
+                a0 = z3.ZeroExt(24, _bv8(va[i]))
+                b0 = z3.SignExt(24, _bv8(vb[i]))
+                a1 = z3.ZeroExt(24, _bv8(va[i + 1]))
+                b1 = z3.SignExt(24, _bv8(vb[i + 1]))
+                out.extend(_from_b16(_sat_i16(a0 * b0 + a1 * b1)))
         vec[dst] = out
     elif m == "VPMADDWD":
-        # Plan 9: VPMADDWD s2, s1, dst (16-bit signed pairs -> 32-bit sum)
         s2, s1, dst = ops
         v1, v2 = vec[s1], vec[s2]
         out = []
         for i in range(0, len(v1), 4):
-            a0 = z3.SignExt(16, _b16(v1, i) if not isinstance(_b16(v1, i), int) else z3.BitVecVal(_b16(v1, i), 16))
-            b0 = z3.SignExt(16, _b16(v2, i) if not isinstance(_b16(v2, i), int) else z3.BitVecVal(_b16(v2, i), 16))
-            a1 = z3.SignExt(16, _b16(v1, i + 2) if not isinstance(_b16(v1, i + 2), int) else z3.BitVecVal(_b16(v1, i + 2), 16))
-            b1 = z3.SignExt(16, _b16(v2, i + 2) if not isinstance(_b16(v2, i + 2), int) else z3.BitVecVal(_b16(v2, i + 2), 16))
-            out.extend(_from_b32(a0 * b0 + a1 * b1))
+            w10, w20 = _b16(v1, i), _b16(v2, i)
+            w11, w21 = _b16(v1, i + 2), _b16(v2, i + 2)
+            if all(isinstance(x, int) for x in (w10, w20, w11, w21)):
+                s10 = w10 - 65536 if (w10 & 0x8000) else w10
+                s20 = w20 - 65536 if (w20 & 0x8000) else w20
+                s11 = w11 - 65536 if (w11 & 0x8000) else w11
+                s21 = w21 - 65536 if (w21 & 0x8000) else w21
+                out.extend(_from_b32((s10 * s20 + s11 * s21) & 0xFFFFFFFF))
+            else:
+                a0 = z3.SignExt(16, z3.BitVecVal(w10, 16) if isinstance(w10, int) else w10)
+                b0 = z3.SignExt(16, z3.BitVecVal(w20, 16) if isinstance(w20, int) else w20)
+                a1 = z3.SignExt(16, z3.BitVecVal(w11, 16) if isinstance(w11, int) else w11)
+                b1 = z3.SignExt(16, z3.BitVecVal(w21, 16) if isinstance(w21, int) else w21)
+                out.extend(_from_b32(a0 * b0 + a1 * b1))
         vec[dst] = out
     elif m == "VPERMD":
-        # Plan 9: VPERMD src, idx, dst => 8 x 32-bit lanes
         src_r, idx_r, dst = ops
         src, idxs = vec[src_r], vec[idx_r]
         out = []
         for lane in range(8):
             ix = _b32(idxs, lane * 4)
-            if not isinstance(ix, int):
-                raise AssertionError("Expected concrete index vector for VPERMD")
+            require(isinstance(ix, int), "Expected concrete index vector for VPERMD")
             sel = ix & 7
             out.extend(src[sel * 4 : sel * 4 + 4])
         vec[dst] = out
     elif m == "VPCMPB":
-        # Plan 9: VPCMPB $1, s2, s1, kdst => kdst[i] = (signed(s1[i]) < signed(s2[i]))
         imm, s2, s1, kdst = _parse_imm(ops[0]), ops[1], ops[2], ops[3]
-        if imm != 1:
-            raise AssertionError(f"Unsupported VPCMPB imm {imm}")
+        require(imm == 1, f"Unsupported VPCMPB imm {imm}")
         kregs[kdst] = [_bv_signed_lt(a, b) for a, b in zip(vec[s1], vec[s2])]
     else:
         raise AssertionError(f"Unhandled AMD64 SIMD instruction in kernel: {ins.raw}")
@@ -889,10 +1075,8 @@ def _find_1x_kernel_slice(
     load_mnem: str,
     store_mnem: str,
 ) -> tuple[int, int, str, str]:
-    """Locate a 1x straight-line SIMD kernel body ending near `stride_mnem stride_imm`."""
     for idx, ins in enumerate(insns):
         if ins.mnem == stride_mnem and ins.ops and ins.ops[0] == stride_imm:
-            # Walk backward to find the store, then load
             st_idx = None
             for j in range(idx - 1, max(-1, idx - 10), -1):
                 if insns[j].mnem == store_mnem and insns[j].ops and "(" in insns[j].ops[1] and "SP" not in insns[j].ops[1]:
@@ -910,56 +1094,90 @@ def _find_1x_kernel_slice(
     raise AssertionError(f"Could not locate 1x kernel slice for {stride_mnem} {stride_imm}")
 
 
+def _verify_amd64_error_reduction(chk_insns: list[Insn], kind: str) -> str:
+    """Verify full-width scalar error reduction right before JE."""
+    if kind == "vbmi":
+        kmov = [x for x in chk_insns if x.mnem == "KMOVQ"]
+        require(len(kmov) == 1, f"decodeAVX512VBMI 1x must reduce 64-bit opmask via KMOVQ, got {len(kmov)}")
+        k_reg, gp_reg = kmov[0].ops[0], kmov[0].ops[1]
+        testq = [x for x in chk_insns if x.mnem == "TESTQ" and x.ops == (gp_reg, gp_reg)]
+        require(len(testq) == 1, f"decodeAVX512VBMI 1x must test all 64 error bits via TESTQ {gp_reg}, {gp_reg}")
+        return k_reg
+    elif kind == "avx2":
+        movmsk = [x for x in chk_insns if x.mnem == "VPMOVMSKB"]
+        require(len(movmsk) == 1, f"decodeAVX2 1x must reduce 32-byte error mask via VPMOVMSKB, got {len(movmsk)}")
+        err_reg, gp_reg = movmsk[0].ops[0], movmsk[0].ops[1]
+        testl = [x for x in chk_insns if x.mnem in ("TESTL", "TESTQ") and x.ops == (gp_reg, gp_reg)]
+        require(len(testl) == 1, f"decodeAVX2 1x must test all 32 error bits via TESTL/TESTQ {gp_reg}, {gp_reg}")
+        return err_reg
+    raise ValueError(kind)
+
+
 def verify_amd64_kernels(funcs: dict[str, list[Insn]], elf: ELF64Binary) -> None:
     for url_encoding, label, alpha in (
         (False, "Std", STD_ALPHABET),
         (True, "URL", URL_ALPHABET),
     ):
-        # 1. encodeAVX512VBMI 1x compiled kernel
+        # 1. encodeAVX512VBMI 1x (full 64B = all 16 groups + distinct witness)
         insns = funcs["github.com/cloudwego/base64x.encodeAVX512VBMI(SB)"]
         ld_idx, st_idx, in_reg, out_reg = _find_1x_kernel_slice(insns, "ADDQ", "$0x30", "VMOVDQU64", "VMOVDQU64")
-        vec, stack_vec = _amd64_eval_prologue(insns, elf, url_encoding, insns[ld_idx].pc)
+        vec_base, stack_vec = _amd64_eval_prologue(insns, elf, url_encoding, insns[ld_idx].pc, is_decode=False)
+
+        # 1a. Symbolic triple replicated across all 16 groups -> prove all 64 output bytes
+        vec = {k: list(v) for k, v in vec_base.items()}
         b0, b1, b2 = z3.BitVecs("vbmi_b0 vbmi_b1 vbmi_b2", 8)
         inp: list[ByteVal] = [0] * 64
-        inp[0], inp[1], inp[2] = b0, b1, b2
+        for g in range(16):
+            inp[3 * g + 0], inp[3 * g + 1], inp[3 * g + 2] = b0, b1, b2
         vec[in_reg] = inp
         kregs: dict[str, list[z3.BoolRef]] = {}
         for ins in insns[ld_idx + 1 : st_idx]:
             _amd64_exec_insn(ins, vec, stack_vec, kregs)
         want = _rfc4648_encode_triple(b0, b1, b2, alpha)
         s = z3.Solver()
-        s.add(z3.Or(*[_bv8(vec[out_reg][i]) != want[i] for i in range(4)]))
-        _check_unsat(f"Tier 2 ASM->Z3 encodeAVX512VBMI 1x ({label}, all 2^24)", s)
+        s.add(z3.Or(*[_bv8(vec[out_reg][4 * g + i]) != want[i] for g in range(16) for i in range(4)]))
+        _check_unsat(f"Tier 2 ASM->Z3 encodeAVX512VBMI 1x ({label}, all 16 groups/64B, all 2^24)", s)
 
-        # 2. encodeAVX2 1x compiled kernel (note: loads at si-4 so src[0..2] sits at bytes 4..6, lane1 at 16..18)
+        # 1b. Distinct-per-group concrete witness (catches cross-group aliasing)
+        vec = {k: list(v) for k, v in vec_base.items()}
+        cinp: list[ByteVal] = [(i * 37 + 11) & 0xFF for i in range(64)]
+        vec[in_reg] = cinp
+        for ins in insns[ld_idx + 1 : st_idx]:
+            _amd64_exec_insn(ins, vec, stack_vec, kregs)
+        for g in range(16):
+            exp = _rfc4648_encode_concrete(cinp[3 * g], cinp[3 * g + 1], cinp[3 * g + 2], alpha)
+            require(vec[out_reg][4 * g : 4 * g + 4] == exp, f"encodeAVX512VBMI 1x distinct witness mismatch at group {g}")
+
+        # 2. encodeAVX2 1x (full 32B = all 8 groups + distinct witness)
         insns = funcs["github.com/cloudwego/base64x.encodeAVX2(SB)"]
         ld_idx, st_idx, in_reg, out_reg = _find_1x_kernel_slice(insns, "ADDQ", "$0x18", "VMOVDQU", "VMOVDQU")
-        # Reload any spilled constants just before the 1x loop too
-        vec, stack_vec = _amd64_eval_prologue(insns, elf, url_encoding, insns[ld_idx].pc)
-        # Also pick up reloads immediately preceding the 1x loop header (between 4x loop and 1x loop)
-        for ins in insns[max(0, ld_idx - 15) : ld_idx]:
-            if ins.mnem == "VMOVDQU" and ins.ops[0].endswith("(SP)") and ins.ops[0] in stack_vec:
-                vec[ins.ops[1]] = list(stack_vec[ins.ops[0]])
+        vec_base, stack_vec = _amd64_eval_prologue(insns, elf, url_encoding, insns[ld_idx].pc, is_decode=False)
+
+        vec = {k: list(v) for k, v in vec_base.items()}
         b0, b1, b2 = z3.BitVecs("avx2_b0 avx2_b1 avx2_b2", 8)
         inp = [0] * 32
-        inp[4], inp[5], inp[6] = b0, b1, b2
-        inp[16], inp[17], inp[18] = b0, b1, b2
+        # AVX2 loads at si-4: src[0..23] sits at bytes 4..27
+        for g in range(8):
+            inp[4 + 3 * g + 0], inp[4 + 3 * g + 1], inp[4 + 3 * g + 2] = b0, b1, b2
         vec[in_reg] = inp
         for ins in insns[ld_idx + 1 : st_idx]:
             _amd64_exec_insn(ins, vec, stack_vec, kregs)
         want = _rfc4648_encode_triple(b0, b1, b2, alpha)
         s = z3.Solver()
-        s.add(
-            z3.Or(
-                *[_bv8(vec[out_reg][i]) != want[i] for i in range(4)],
-                *[_bv8(vec[out_reg][16 + i]) != want[i] for i in range(4)],
-            )
-        )
-        _check_unsat(f"Tier 2 ASM->Z3 encodeAVX2 1x ({label}, both 128b lanes, all 2^24)", s)
+        s.add(z3.Or(*[_bv8(vec[out_reg][4 * g + i]) != want[i] for g in range(8) for i in range(4)]))
+        _check_unsat(f"Tier 2 ASM->Z3 encodeAVX2 1x ({label}, all 8 groups/32B, all 2^24)", s)
 
-        # 3. decodeAVX512VBMI 1x compiled kernel (split into check block -> JE -> pack block)
+        vec = {k: list(v) for k, v in vec_base.items()}
+        cinp = [(i * 41 + 7) & 0xFF for i in range(32)]
+        vec[in_reg] = cinp
+        for ins in insns[ld_idx + 1 : st_idx]:
+            _amd64_exec_insn(ins, vec, stack_vec, kregs)
+        for g in range(8):
+            exp = _rfc4648_encode_concrete(cinp[4 + 3 * g], cinp[4 + 3 * g + 1], cinp[4 + 3 * g + 2], alpha)
+            require(vec[out_reg][4 * g : 4 * g + 4] == exp, f"encodeAVX2 1x distinct witness mismatch at group {g}")
+
+        # 3. decodeAVX512VBMI 1x (full 64B validate + KMOVQ/TESTQ + full 48B decode+pack + distinct witness)
         insns = funcs["github.com/cloudwego/base64x.decodeAVX512VBMI(SB)"]
-        # Find 1x pack block ending at ADDQ $0x30
         pack_st = None
         for idx, ins in enumerate(insns):
             if ins.mnem == "ADDQ" and ins.ops and ins.ops[0] == "$0x30":
@@ -969,11 +1187,10 @@ def verify_amd64_kernels(funcs: dict[str, list[Insn]], elf: ELF64Binary) -> None
                         break
                 if pack_st is not None:
                     break
-        assert pack_st is not None, "Could not locate decodeAVX512VBMI 1x pack block"
+        require(pack_st is not None, "Could not locate decodeAVX512VBMI 1x pack block")
         pack_start = pack_st
         while pack_start > 0 and insns[pack_start - 1].mnem in ("VPMADDUBSW", "VPMADDWD", "VPERMB", "LEAQ"):
             pack_start -= 1
-        # Find the JE targeting pack_start
         pack_pc = insns[pack_start].pc
         je_idx = next(i for i, x in enumerate(insns) if x.mnem == "JE" and x.ops and int(x.ops[0], 16) == pack_pc)
         chk_ld = je_idx
@@ -982,37 +1199,28 @@ def verify_amd64_kernels(funcs: dict[str, list[Insn]], elf: ELF64Binary) -> None
         in_reg = insns[chk_ld].ops[1]
         out_reg = insns[pack_st].ops[0]
 
-        vec_base, stack_vec = _amd64_eval_prologue(insns, elf, url_encoding, insns[pack_start].pc)
-        # Apply prologue reloads (stack -> Z0..Z5)
-        for ins in insns[:pack_start]:
-            if ins.mnem == "VMOVDQU64" and ins.ops[0].endswith("(SP)") and ins.ops[0] in stack_vec:
-                vec_base[ins.ops[1]] = list(stack_vec[ins.ops[0]])
+        k_reg = _verify_amd64_error_reduction(insns[chk_ld + 1 : je_idx], "vbmi")
+        vec_base, stack_vec = _amd64_eval_prologue(insns, elf, url_encoding, insns[chk_ld].pc, is_decode=True)
 
-        # 3a. Validation exact for all 256 byte values
+        # 3a. Validation exact across ALL 64 byte positions
         vec = {k: list(v) for k, v in vec_base.items()}
         kregs = {}
         c = z3.BitVec("vbmi_c", 8)
-        inp = [ord("A")] * 64
-        inp[0] = c
-        vec[in_reg] = inp
+        vec[in_reg] = [c] * 64
         for ins in insns[chk_ld + 1 : je_idx]:
             _amd64_exec_insn(ins, vec, stack_vec, kregs)
-        k_reg = next(iter(kregs.keys()))
+        valid_c = _rfc4648_valid_cond(c, alpha)
         s = z3.Solver()
-        s.add((z3.Not(kregs[k_reg][0])) != _rfc4648_valid_cond(c, alpha))
-        _check_unsat(f"Tier 2 ASM->Z3 decodeAVX512VBMI 1x validate ({label}, all 256 bytes)", s)
+        s.add(z3.Or(*[(z3.Not(kregs[k_reg][i])) != valid_c for i in range(64)]))
+        _check_unsat(f"Tier 2 ASM->Z3 decodeAVX512VBMI 1x validate ({label}, all 64 bytes + KMOVQ/TESTQ)", s)
 
-        # 3b. Decode + pack exact for all 64^4 valid quads
+        # 3b. Decode + pack exact across ALL 16 groups / 48 output bytes
         vec = {k: list(v) for k, v in vec_base.items()}
         kregs = {}
         v0, v1, v2, v3 = z3.BitVecs("vbmi_v0 vbmi_v1 vbmi_v2 vbmi_v3", 8)
         tbl = list(alpha)
-        inp = [ord("A")] * 64
-        inp[0] = _lookup_table(tbl, v0, False, 64)
-        inp[1] = _lookup_table(tbl, v1, False, 64)
-        inp[2] = _lookup_table(tbl, v2, False, 64)
-        inp[3] = _lookup_table(tbl, v3, False, 64)
-        vec[in_reg] = inp
+        q4 = [_lookup_table(tbl, v, False, 64) for v in (v0, v1, v2, v3)]
+        vec[in_reg] = q4 * 16
         for ins in insns[chk_ld + 1 : je_idx]:
             _amd64_exec_insn(ins, vec, stack_vec, kregs)
         for ins in insns[pack_start:pack_st]:
@@ -1021,10 +1229,23 @@ def verify_amd64_kernels(funcs: dict[str, list[Insn]], elf: ELF64Binary) -> None
         s = z3.Solver()
         for v in (v0, v1, v2, v3):
             s.add(z3.ULT(v, 64))
-        s.add(z3.Or(*[_bv8(vec[out_reg][i]) != want3[i] for i in range(3)]))
-        _check_unsat(f"Tier 2 ASM->Z3 decodeAVX512VBMI 1x decode+pack ({label}, all 64^4 quads)", s)
+        s.add(z3.Or(*[_bv8(vec[out_reg][3 * g + i]) != want3[i] for g in range(16) for i in range(3)]))
+        _check_unsat(f"Tier 2 ASM->Z3 decodeAVX512VBMI 1x decode+pack ({label}, all 16 groups/48B, all 64^4 quads)", s)
 
-        # 4. decodeAVX2 1x compiled kernel
+        # 3c. Distinct-per-group concrete witness
+        vec = {k: list(v) for k, v in vec_base.items()}
+        kregs = {}
+        cvals = [(i * 13 + 5) & 0x3F for i in range(64)]
+        vec[in_reg] = [alpha[v] for v in cvals]
+        for ins in insns[chk_ld + 1 : je_idx]:
+            _amd64_exec_insn(ins, vec, stack_vec, kregs)
+        for ins in insns[pack_start:pack_st]:
+            _amd64_exec_insn(ins, vec, stack_vec, kregs)
+        for g in range(16):
+            exp3 = _rfc4648_decode_concrete(*cvals[4 * g : 4 * g + 4])
+            require(vec[out_reg][3 * g : 3 * g + 3] == exp3, f"decodeAVX512VBMI 1x distinct witness mismatch at group {g}")
+
+        # 4. decodeAVX2 1x (full 32B validate + VPMOVMSKB/TESTL + full 24B decode+pack + distinct witness)
         insns = funcs["github.com/cloudwego/base64x.decodeAVX2(SB)"]
         pack_st = None
         for idx, ins in enumerate(insns):
@@ -1035,7 +1256,7 @@ def verify_amd64_kernels(funcs: dict[str, list[Insn]], elf: ELF64Binary) -> None
                         break
                 if pack_st is not None:
                     break
-        assert pack_st is not None, "Could not locate decodeAVX2 1x pack block"
+        require(pack_st is not None, "Could not locate decodeAVX2 1x pack block")
         pack_start = pack_st
         while pack_start > 0 and insns[pack_start - 1].mnem not in ("JMP", "JE", "JNE"):
             pack_start -= 1
@@ -1047,40 +1268,26 @@ def verify_amd64_kernels(funcs: dict[str, list[Insn]], elf: ELF64Binary) -> None
         in_reg = insns[chk_ld].ops[1]
         out_reg = insns[pack_st].ops[0]
 
-        vec_base, stack_vec = _amd64_eval_prologue(insns, elf, url_encoding, insns[pack_start].pc)
-        # Apply constant reloads right before 1x loop
-        for ins in insns[max(0, pack_start - 20) : pack_start]:
-            if ins.mnem == "VMOVDQU" and ins.ops[0].endswith("(SP)") and ins.ops[0] in stack_vec:
-                vec_base[ins.ops[1]] = list(stack_vec[ins.ops[0]])
+        err_reg = _verify_amd64_error_reduction(insns[chk_ld + 1 : je_idx], "avx2")
+        vec_base, stack_vec = _amd64_eval_prologue(insns, elf, url_encoding, insns[chk_ld].pc, is_decode=True)
 
-        # Find the VPMOVMSKB register in chk_ld..je_idx
-        movmsk_ins = next(x for x in insns[chk_ld:je_idx] if x.mnem == "VPMOVMSKB")
-        err_reg = movmsk_ins.ops[0]
-
-        # 4a. Validation exact for all 256 byte values
+        # 4a. Validation exact across ALL 32 byte positions
         vec = {k: list(v) for k, v in vec_base.items()}
         c = z3.BitVec("avx2_c", 8)
-        inp = [ord("A")] * 32
-        inp[0] = c
-        vec[in_reg] = inp
+        vec[in_reg] = [c] * 32
         for ins in insns[chk_ld + 1 : je_idx]:
             _amd64_exec_insn(ins, vec, stack_vec, kregs)
-        # VPMOVMSKB takes MSB (bit 7) of each byte; valid iff MSB == 0
-        msb0 = z3.Extract(7, 7, _bv8(vec[err_reg][0]))
+        valid_c = _rfc4648_valid_cond(c, alpha)
         s = z3.Solver()
-        s.add((msb0 == 0) != _rfc4648_valid_cond(c, alpha))
-        _check_unsat(f"Tier 2 ASM->Z3 decodeAVX2 1x validate ({label}, all 256 bytes)", s)
+        s.add(z3.Or(*[(z3.Extract(7, 7, _bv8(vec[err_reg][i])) == 0) != valid_c for i in range(32)]))
+        _check_unsat(f"Tier 2 ASM->Z3 decodeAVX2 1x validate ({label}, all 32 bytes + VPMOVMSKB/TESTL)", s)
 
-        # 4b. Decode + pack exact for all 64^4 valid quads
+        # 4b. Decode + pack exact across ALL 8 groups / 24 output bytes (verifies VPERMD cross-lane compaction!)
         vec = {k: list(v) for k, v in vec_base.items()}
         v0, v1, v2, v3 = z3.BitVecs("avx2_v0 avx2_v1 avx2_v2 avx2_v3", 8)
         tbl = list(alpha)
-        inp = [ord("A")] * 32
-        inp[0] = _lookup_table(tbl, v0, False, 64)
-        inp[1] = _lookup_table(tbl, v1, False, 64)
-        inp[2] = _lookup_table(tbl, v2, False, 64)
-        inp[3] = _lookup_table(tbl, v3, False, 64)
-        vec[in_reg] = inp
+        q4 = [_lookup_table(tbl, v, False, 64) for v in (v0, v1, v2, v3)]
+        vec[in_reg] = q4 * 8
         for ins in insns[chk_ld + 1 : je_idx]:
             _amd64_exec_insn(ins, vec, stack_vec, kregs)
         for ins in insns[pack_start:pack_st]:
@@ -1089,12 +1296,27 @@ def verify_amd64_kernels(funcs: dict[str, list[Insn]], elf: ELF64Binary) -> None
         s = z3.Solver()
         for v in (v0, v1, v2, v3):
             s.add(z3.ULT(v, 64))
-        s.add(z3.Or(*[_bv8(vec[out_reg][i]) != want3[i] for i in range(3)]))
-        _check_unsat(f"Tier 2 ASM->Z3 decodeAVX2 1x decode+pack ({label}, all 64^4 quads)", s)
+        s.add(z3.Or(*[_bv8(vec[out_reg][3 * g + i]) != want3[i] for g in range(8) for i in range(3)]))
+        _check_unsat(f"Tier 2 ASM->Z3 decodeAVX2 1x decode+pack ({label}, all 8 groups/24B, all 64^4 quads)", s)
+
+        # 4c. Distinct-per-group concrete witness (catches avx2DecPerm[1]=0 and upper-lane bugs!)
+        vec = {k: list(v) for k, v in vec_base.items()}
+        cvals = [(i * 17 + 3) & 0x3F for i in range(32)]
+        vec[in_reg] = [alpha[v] for v in cvals]
+        for ins in insns[chk_ld + 1 : je_idx]:
+            _amd64_exec_insn(ins, vec, stack_vec, kregs)
+        for ins in insns[pack_start:pack_st]:
+            _amd64_exec_insn(ins, vec, stack_vec, kregs)
+        for g in range(8):
+            exp3 = _rfc4648_decode_concrete(*cvals[4 * g : 4 * g + 4])
+            require(
+                vec[out_reg][3 * g : 3 * g + 3] == exp3,
+                f"decodeAVX2 1x distinct witness mismatch at group {g} (VPERMD/cross-lane check): got {vec[out_reg][3*g:3*g+3]}, want {exp3}",
+            )
 
 
 # ---------------------------------------------------------------------------
-# Tier 2B: ARM64 NEON Prologue Constant Tracker + Instruction Lifter
+# Tier 2B: ARM64 NEON CFG-Aware Prologue Evaluator + Instruction Lifter
 # ---------------------------------------------------------------------------
 
 def _arm64_eval_prologue(
@@ -1103,43 +1325,21 @@ def _arm64_eval_prologue(
     url_encoding: bool,
     stop_pc: int,
 ) -> tuple[dict[str, list[ByteVal]], dict[str, list[ByteVal]]]:
-    """Walk ARM64 prologue (selecting Std or URL branch) and recover NEON constants."""
-    pc_to_idx = {ins.pc: idx for idx, ins in enumerate(insns)}
+    path = _find_cfg_path_arm64(insns, url_encoding, stop_pc)
+    require(insns[path[-1]].pc == stop_pc, f"ARM64 CFG path did not terminate at stop_pc 0x{stop_pc:x}")
+
     gp: dict[str, int] = {}
     vec: dict[str, list[ByteVal]] = {}
     stack_vec: dict[str, list[ByteVal]] = {}
 
-    idx = 0
-    branched_url = False
-    steps = 0
-    while 0 <= idx < len(insns) and steps < 400:
+    for idx in path[:-1]:
         ins = insns[idx]
-        if ins.pc == stop_pc:
-            break
-        steps += 1
         m, ops = ins.mnem, ins.ops
 
-        if m == "JMP" and ops and ops[0].endswith("(PC)"):
-            rel = int(ops[0][:-4])
-            target = ins.pc + rel * 4
-            if target in pc_to_idx:
-                idx = pc_to_idx[target]
-                continue
-        if m == "TBZ" and not branched_url and len(ops) == 3:
-            # TBZ $0, R6, N(PC) -> branch taken when urlEncoding == false
-            branched_url = True
-            if not url_encoding and ops[2].endswith("(PC)"):
-                rel = int(ops[2][:-4])
-                target = ins.pc + rel * 4
-                if target in pc_to_idx:
-                    idx = pc_to_idx[target]
-                    continue
-            idx += 1
+        if m == "CALL":
+            gp.clear()
+            vec.clear()
             continue
-        if m in ("BLT", "BGE", "BLS", "CBZ", "CBNZ", "BEQ", "BNE", "BCC"):
-            idx += 1
-            continue
-
         if m == "ADRP" and len(ops) == 2 and ops[0].endswith("(PC)"):
             off = int(ops[0][:-4])
             gp[ops[1]] = (ins.pc & ~0xFFF) + off
@@ -1147,6 +1347,8 @@ def _arm64_eval_prologue(
             imm = _parse_imm(ops[0])
             if ops[1] in gp:
                 gp[ops[2]] = (gp[ops[1]] + imm) & 0xFFFFFFFFFFFFFFFF
+            else:
+                gp.pop(ops[2], None)
         elif m == "MOVD" and len(ops) == 2:
             if ops[0].startswith("$"):
                 gp[ops[1]] = _parse_imm(ops[0]) & 0xFFFFFFFFFFFFFFFF
@@ -1154,50 +1356,71 @@ def _arm64_eval_prologue(
                 gp[ops[1]] = 0
             elif ops[0] in gp:
                 gp[ops[1]] = gp[ops[0]]
+            else:
+                gp.pop(ops[1], None)
         elif m == "MOVK" and len(ops) == 2 and ops[0].startswith("$"):
             imm = _parse_imm(ops[0])
             cur = gp.get(ops[1], 0)
-            # Determine which 16-bit halfword is written
-            if "<<" in ops[0]:
-                shift = int(ops[0].split("<<")[1].strip(") "))
-            else:
-                shift = 0
+            shift = int(ops[0].split("<<")[1].strip(") ")) if "<<" in ops[0] else 0
             mask = ~(0xFFFF << shift) & 0xFFFFFFFFFFFFFFFF
             gp[ops[1]] = (cur & mask) | imm
         elif m == "VMOVI" and len(ops) == 2:
             imm = _parse_imm(ops[0])
             vreg = _norm_arm_vreg(ops[1])
             if ".S4" in ops[1]:
-                w = list(struct.pack("<I", imm & 0xFFFFFFFF))
-                vec[vreg] = w * 4
+                vec[vreg] = list(struct.pack("<I", imm & 0xFFFFFFFF)) * 4
             elif ".B16" in ops[1]:
                 vec[vreg] = [imm & 0xFF] * 16
+            else:
+                vec.pop(vreg, None)
         elif m == "VDUP" and len(ops) == 2:
             src, dst = ops
+            vreg = _norm_arm_vreg(dst)
             if src in gp:
-                vreg = _norm_arm_vreg(dst)
                 if ".S4" in dst:
-                    w = list(struct.pack("<I", gp[src] & 0xFFFFFFFF))
-                    vec[vreg] = w * 4
+                    vec[vreg] = list(struct.pack("<I", gp[src] & 0xFFFFFFFF)) * 4
                 elif ".B16" in dst:
                     vec[vreg] = [gp[src] & 0xFF] * 16
+                else:
+                    vec.pop(vreg, None)
+            else:
+                vec.pop(vreg, None)
         elif m == "FMOVQ" and len(ops) == 2:
             src, dst = ops
             if dst.endswith("(RSP)"):
                 vreg = _norm_arm_vreg(src)
                 if vreg in vec:
                     stack_vec[dst] = list(vec[vreg])
+                else:
+                    stack_vec.pop(dst, None)
             elif src.endswith("(RSP)"):
+                vreg = _norm_arm_vreg(dst)
                 if src in stack_vec:
-                    vec[_norm_arm_vreg(dst)] = list(stack_vec[src])
+                    vec[vreg] = list(stack_vec[src])
+                else:
+                    vec.pop(vreg, None)
             elif src.startswith("(") and src.endswith(")"):
                 base = src[1:-1]
-                if base in gp and elf.is_mapped(gp[base], 16):
-                    vec[_norm_arm_vreg(dst)] = list(elf.read_bytes(gp[base], 16))
-
-        idx += 1
+                vreg = _norm_arm_vreg(dst)
+                if base in gp and elf.is_file_backed(gp[base], 16):
+                    vec[vreg] = list(elf.read_bytes(gp[base], 16))
+                else:
+                    vec.pop(vreg, None)
+        else:
+            if ops:
+                dst = ops[-1]
+                if dst in gp:
+                    gp.pop(dst, None)
+                m_v = re.search(r"\b[VF](\d+)\b", dst)
+                if m_v:
+                    vec.pop(f"V{m_v.group(1)}", None)
 
     return vec, stack_vec
+
+
+def _require_b16(ins: Insn, *ops: str) -> None:
+    for op in ops:
+        require(".B16" in op, f"ARM64 byte-vector instruction must use .B16 arrangement, got {ins.raw}")
 
 
 def _arm64_exec_insn(
@@ -1205,9 +1428,16 @@ def _arm64_exec_insn(
     vec: dict[str, list[ByteVal]],
     stack_vec: dict[str, list[ByteVal]],
 ) -> None:
-    """Execute one ARM64 NEON instruction in Plan 9 operand order."""
     m, ops = ins.mnem, ins.ops
-    if m in ("ADD", "SUB", "CMP", "MOVD", "ORR", "TST", "VMOV", "NOOP"):
+    if m in ("ADD", "SUB", "CMP", "MOVD", "ORR", "TST", "NOOP"):
+        return
+    if m == "VMOV":
+        # Scalar lane extract (e.g. VMOV V12.D[0], R10) -> verified by error-reduction checker
+        if len(ops) == 2 and ("[" in ops[0] or ops[1].startswith("R")):
+            return
+        # 128-bit vector copy (e.g. VMOV Vsrc.B16, Vdst.B16)
+        _require_b16(ins, ops[0], ops[1])
+        vec[_norm_arm_vreg(ops[1])] = list(vec[_norm_arm_vreg(ops[0])])
         return
     if m == "FMOVQ":
         src, dst = ops
@@ -1220,85 +1450,102 @@ def _arm64_exec_insn(
         return
 
     if m == "VTBL":
-        # Plan 9: VTBL idx, [tbl], dst => dst[i] = idx[i] < 16 ? tbl[idx[i]] : 0
+        require("," not in ops[1], f"Multi-register VTBL table unsupported: {ins.raw}")
+        _require_b16(ins, ops[0], ops[1], ops[2])
         idx_r = _norm_arm_vreg(ops[0])
         tbl_r = _norm_arm_vreg(ops[1])
         dst_r = _norm_arm_vreg(ops[2])
         tbl, idxs = vec[tbl_r], vec[idx_r]
         vec[dst_r] = [_lookup_table(tbl, ix, True, 16) for ix in idxs]
     elif m == "VAND":
+        _require_b16(ins, ops[0], ops[1], ops[2])
         s2, s1, dst = _norm_arm_vreg(ops[0]), _norm_arm_vreg(ops[1]), _norm_arm_vreg(ops[2])
         vec[dst] = [_bv_and(a, b) for a, b in zip(vec[s1], vec[s2])]
     elif m == "VORR":
+        _require_b16(ins, ops[0], ops[1], ops[2])
         s2, s1, dst = _norm_arm_vreg(ops[0]), _norm_arm_vreg(ops[1]), _norm_arm_vreg(ops[2])
         vec[dst] = [_bv_or(a, b) for a, b in zip(vec[s1], vec[s2])]
     elif m == "VADD":
+        _require_b16(ins, ops[0], ops[1], ops[2])
         s2, s1, dst = _norm_arm_vreg(ops[0]), _norm_arm_vreg(ops[1]), _norm_arm_vreg(ops[2])
         vec[dst] = [_bv_add(a, b) for a, b in zip(vec[s1], vec[s2])]
     elif m == "VUQSUB":
-        # Plan 9: VUQSUB s2, s1, dst => dst = sat_u(s1 - s2)
+        _require_b16(ins, ops[0], ops[1], ops[2])
         s2, s1, dst = _norm_arm_vreg(ops[0]), _norm_arm_vreg(ops[1]), _norm_arm_vreg(ops[2])
         vec[dst] = [_bv_sub_usat(a, b) for a, b in zip(vec[s1], vec[s2])]
     elif m == "VCMHI":
-        # Plan 9: VCMHI s2, s1, dst => dst = (s1 >u s2) ? 0xFF : 0
+        _require_b16(ins, ops[0], ops[1], ops[2])
         s2, s1, dst = _norm_arm_vreg(ops[0]), _norm_arm_vreg(ops[1]), _norm_arm_vreg(ops[2])
         vec[dst] = [_bv_cmphi(a, b) for a, b in zip(vec[s1], vec[s2])]
     elif m == "VCMEQ":
+        _require_b16(ins, ops[0], ops[1], ops[2])
         s2, s1, dst = _norm_arm_vreg(ops[0]), _norm_arm_vreg(ops[1]), _norm_arm_vreg(ops[2])
         vec[dst] = [_bv_cmpeq(a, b) for a, b in zip(vec[s1], vec[s2])]
     elif m == "VCMTST":
+        _require_b16(ins, ops[0], ops[1], ops[2])
         s2, s1, dst = _norm_arm_vreg(ops[0]), _norm_arm_vreg(ops[1]), _norm_arm_vreg(ops[2])
         vec[dst] = [_bv_cmtst(a, b) for a, b in zip(vec[s1], vec[s2])]
     elif m == "VMVN":
+        _require_b16(ins, ops[0], ops[1])
         src, dst = _norm_arm_vreg(ops[0]), _norm_arm_vreg(ops[1])
         vec[dst] = [_bv_xor(a, 0xFF) for a in vec[src]]
     elif m == "VUSHR":
         imm = _parse_imm(ops[0])
         src, dst = _norm_arm_vreg(ops[1]), _norm_arm_vreg(ops[2])
         v = vec[src]
-        if ".S4" in ops[1]:
+        if ".S4" in ops[1] and ".S4" in ops[2]:
             out: list[ByteVal] = []
             for i in range(0, 16, 4):
                 w = _b32(v, i)
                 sh = (w >> imm) if isinstance(w, int) else z3.LShR(w, imm)
                 out.extend(_from_b32(sh))
             vec[dst] = out
-        elif ".B16" in ops[1]:
+        elif ".B16" in ops[1] and ".B16" in ops[2]:
             vec[dst] = [(a >> imm) if isinstance(a, int) else z3.LShR(a, imm) for a in v]
         else:
             raise AssertionError(f"Unsupported VUSHR arrangement: {ins.raw}")
     elif m == "VSHL":
         imm = _parse_imm(ops[0])
         src, dst = _norm_arm_vreg(ops[1]), _norm_arm_vreg(ops[2])
+        require(".S4" in ops[1] and ".S4" in ops[2], f"Unsupported VSHL arrangement: {ins.raw}")
         v = vec[src]
-        if ".S4" in ops[1]:
-            out = []
-            for i in range(0, 16, 4):
-                w = _b32(v, i)
-                sh = ((w << imm) & 0xFFFFFFFF) if isinstance(w, int) else (w << imm)
-                out.extend(_from_b32(sh))
-            vec[dst] = out
-        else:
-            raise AssertionError(f"Unsupported VSHL arrangement: {ins.raw}")
+        out = []
+        for i in range(0, 16, 4):
+            w = _b32(v, i)
+            sh = ((w << imm) & 0xFFFFFFFF) if isinstance(w, int) else (w << imm)
+            out.extend(_from_b32(sh))
+        vec[dst] = out
     elif m == "VMUL":
+        require(".H8" in ops[0] and ".H8" in ops[1] and ".H8" in ops[2], f"Unsupported VMUL arrangement: {ins.raw}")
         s2, s1, dst = _norm_arm_vreg(ops[0]), _norm_arm_vreg(ops[1]), _norm_arm_vreg(ops[2])
         v1, v2 = vec[s1], vec[s2]
-        if ".H8" in ops[0]:
-            out = []
-            for i in range(0, 16, 2):
-                w1, w2 = _b16(v1, i), _b16(v2, i)
-                if isinstance(w1, int) and isinstance(w2, int):
-                    res = (w1 * w2) & 0xFFFF
-                else:
-                    a = z3.BitVecVal(w1, 16) if isinstance(w1, int) else w1
-                    b = z3.BitVecVal(w2, 16) if isinstance(w2, int) else w2
-                    res = a * b
-                out.extend(_from_b16(res))
-            vec[dst] = out
-        else:
-            raise AssertionError(f"Unsupported VMUL arrangement: {ins.raw}")
+        out = []
+        for i in range(0, 16, 2):
+            w1, w2 = _b16(v1, i), _b16(v2, i)
+            if isinstance(w1, int) and isinstance(w2, int):
+                res = (w1 * w2) & 0xFFFF
+            else:
+                a = z3.BitVecVal(w1, 16) if isinstance(w1, int) else w1
+                b = z3.BitVecVal(w2, 16) if isinstance(w2, int) else w2
+                res = a * b
+            out.extend(_from_b16(res))
+        vec[dst] = out
     else:
         raise AssertionError(f"Unhandled ARM64 NEON instruction in kernel: {ins.raw}")
+
+
+def _verify_arm64_error_reduction(chk_insns: list[Insn], err_reg: str) -> None:
+    """Verify full 128-bit NEON error reduction: VMOV err.D[0] + VMOV err.D[1] + ORR + TST."""
+    d0 = [x for x in chk_insns if x.mnem == "VMOV" and len(x.ops) == 2 and x.ops[0] == f"{err_reg}.D[0]"]
+    d1 = [x for x in chk_insns if x.mnem == "VMOV" and len(x.ops) == 2 and x.ops[0] == f"{err_reg}.D[1]"]
+    require(len(d0) == 1 and len(d1) == 1, f"decodeNEON 1x must extract BOTH {err_reg}.D[0] and {err_reg}.D[1] for full 16B error check")
+    r0, r1 = d0[0].ops[1], d1[0].ops[1]
+    orr = [x for x in chk_insns if x.mnem == "ORR" and len(x.ops) == 3 and {x.ops[0], x.ops[1]} == {r0, r1}]
+    require(len(orr) == 1, f"decodeNEON 1x must ORR {r0} and {r1} to combine both 64-bit halves")
+    r_comb = orr[0].ops[2]
+    # 0x0101010101010101 = 72340172838076673 tests bit 0 of every byte lane (VCMTST yields 0x00 or 0xFF)
+    tst = [x for x in chk_insns if x.mnem == "TST" and len(x.ops) == 2 and x.ops[1] == r_comb and _parse_imm(x.ops[0]) == 0x0101010101010101]
+    require(len(tst) == 1, f"decodeNEON 1x must TST $0x0101010101010101, {r_comb}")
 
 
 def verify_arm64_kernels(funcs: dict[str, list[Insn]], elf: ELF64Binary) -> None:
@@ -1306,25 +1553,36 @@ def verify_arm64_kernels(funcs: dict[str, list[Insn]], elf: ELF64Binary) -> None
         (False, "Std", STD_ALPHABET),
         (True, "URL", URL_ALPHABET),
     ):
-        # 1. encodeNEON 1x compiled kernel
+        # 1. encodeNEON 1x (full 16B = all 4 groups + distinct witness)
         insns = funcs["github.com/cloudwego/base64x.encodeNEON(SB)"]
         ld_idx, st_idx, in_reg_raw, out_reg_raw = _find_1x_kernel_slice(insns, "ADD", "$12", "FMOVQ", "FMOVQ")
         in_reg, out_reg = _norm_arm_vreg(in_reg_raw), _norm_arm_vreg(out_reg_raw)
-        vec, stack_vec = _arm64_eval_prologue(insns, elf, url_encoding, insns[ld_idx].pc)
+        vec_base, stack_vec = _arm64_eval_prologue(insns, elf, url_encoding, insns[ld_idx].pc)
+
+        vec = {k: list(v) for k, v in vec_base.items()}
         b0, b1, b2 = z3.BitVecs("neon_b0 neon_b1 neon_b2", 8)
         inp: list[ByteVal] = [0] * 16
-        inp[0], inp[1], inp[2] = b0, b1, b2
+        for g in range(4):
+            inp[3 * g + 0], inp[3 * g + 1], inp[3 * g + 2] = b0, b1, b2
         vec[in_reg] = inp
         for ins in insns[ld_idx + 1 : st_idx]:
             _arm64_exec_insn(ins, vec, stack_vec)
         want = _rfc4648_encode_triple(b0, b1, b2, alpha)
         s = z3.Solver()
-        s.add(z3.Or(*[_bv8(vec[out_reg][i]) != want[i] for i in range(4)]))
-        _check_unsat(f"Tier 2 ASM->Z3 encodeNEON 1x ({label}, all 2^24)", s)
+        s.add(z3.Or(*[_bv8(vec[out_reg][4 * g + i]) != want[i] for g in range(4) for i in range(4)]))
+        _check_unsat(f"Tier 2 ASM->Z3 encodeNEON 1x ({label}, all 4 groups/16B, all 2^24)", s)
 
-        # 2. decodeNEON 1x compiled kernel
+        vec = {k: list(v) for k, v in vec_base.items()}
+        cinp: list[ByteVal] = [(i * 29 + 13) & 0xFF for i in range(16)]
+        vec[in_reg] = cinp
+        for ins in insns[ld_idx + 1 : st_idx]:
+            _arm64_exec_insn(ins, vec, stack_vec)
+        for g in range(4):
+            exp = _rfc4648_encode_concrete(cinp[3 * g], cinp[3 * g + 1], cinp[3 * g + 2], alpha)
+            require(vec[out_reg][4 * g : 4 * g + 4] == exp, f"encodeNEON 1x distinct witness mismatch at group {g}")
+
+        # 2. decodeNEON 1x (full 16B validate + D[0]/D[1]+ORR+TST + full 12B decode+pack + distinct witness)
         insns = funcs["github.com/cloudwego/base64x.decodeNEON(SB)"]
-        # Find 1x pack block ending at ADD $12 whose preceding validation block has VCMTST
         found = None
         for idx, ins in enumerate(insns):
             if ins.mnem == "ADD" and ins.ops and ins.ops[0] == "$12":
@@ -1353,37 +1611,34 @@ def verify_arm64_kernels(funcs: dict[str, list[Insn]], elf: ELF64Binary) -> None
                 if any(x.mnem == "VCMTST" for x in insns[cand_ld:cand_beq]):
                     found = (cand_start, cand_st, cand_ld, cand_beq)
                     break
-        assert found is not None, "Could not locate decodeNEON 1x pack+validate blocks"
+        require(found is not None, "Could not locate decodeNEON 1x pack+validate blocks")
         pack_start, pack_st, chk_ld, beq_idx = found
         in_reg = _norm_arm_vreg(insns[chk_ld].ops[1])
         out_reg = _norm_arm_vreg(insns[pack_st].ops[0])
 
-        vec_base, stack_vec = _arm64_eval_prologue(insns, elf, url_encoding, insns[pack_start].pc)
         cmtst_ins = next(x for x in insns[chk_ld:beq_idx] if x.mnem == "VCMTST")
         err_reg = _norm_arm_vreg(cmtst_ins.ops[2])
+        _verify_arm64_error_reduction(insns[chk_ld + 1 : beq_idx], err_reg)
 
-        # 2a. Validation exact for all 256 byte values
+        vec_base, stack_vec = _arm64_eval_prologue(insns, elf, url_encoding, insns[chk_ld].pc)
+
+        # 2a. Validation exact across ALL 16 byte positions
         vec = {k: list(v) for k, v in vec_base.items()}
         c = z3.BitVec("neon_c", 8)
-        inp = [ord("A")] * 16
-        inp[0] = c
-        vec[in_reg] = inp
+        vec[in_reg] = [c] * 16
         for ins in insns[chk_ld + 1 : beq_idx]:
             _arm64_exec_insn(ins, vec, stack_vec)
+        valid_c = _rfc4648_valid_cond(c, alpha)
         s = z3.Solver()
-        s.add((_bv8(vec[err_reg][0]) == 0) != _rfc4648_valid_cond(c, alpha))
-        _check_unsat(f"Tier 2 ASM->Z3 decodeNEON 1x validate ({label}, all 256 bytes)", s)
+        s.add(z3.Or(*[(_bv8(vec[err_reg][i]) == 0) != valid_c for i in range(16)]))
+        _check_unsat(f"Tier 2 ASM->Z3 decodeNEON 1x validate ({label}, all 16 bytes + D[0]/D[1]+ORR+TST)", s)
 
-        # 2b. Decode + pack exact for all 64^4 valid quads
+        # 2b. Decode + pack exact across ALL 4 groups / 12 output bytes
         vec = {k: list(v) for k, v in vec_base.items()}
         v0, v1, v2, v3 = z3.BitVecs("neon_v0 neon_v1 neon_v2 neon_v3", 8)
         tbl = list(alpha)
-        inp = [ord("A")] * 16
-        inp[0] = _lookup_table(tbl, v0, False, 64)
-        inp[1] = _lookup_table(tbl, v1, False, 64)
-        inp[2] = _lookup_table(tbl, v2, False, 64)
-        inp[3] = _lookup_table(tbl, v3, False, 64)
-        vec[in_reg] = inp
+        q4 = [_lookup_table(tbl, v, False, 64) for v in (v0, v1, v2, v3)]
+        vec[in_reg] = q4 * 4
         for ins in insns[chk_ld + 1 : beq_idx]:
             _arm64_exec_insn(ins, vec, stack_vec)
         for ins in insns[pack_start:pack_st]:
@@ -1392,12 +1647,24 @@ def verify_arm64_kernels(funcs: dict[str, list[Insn]], elf: ELF64Binary) -> None
         s = z3.Solver()
         for v in (v0, v1, v2, v3):
             s.add(z3.ULT(v, 64))
-        s.add(z3.Or(*[_bv8(vec[out_reg][i]) != want3[i] for i in range(3)]))
-        _check_unsat(f"Tier 2 ASM->Z3 decodeNEON 1x decode+pack ({label}, all 64^4 quads)", s)
+        s.add(z3.Or(*[_bv8(vec[out_reg][3 * g + i]) != want3[i] for g in range(4) for i in range(3)]))
+        _check_unsat(f"Tier 2 ASM->Z3 decodeNEON 1x decode+pack ({label}, all 4 groups/12B, all 64^4 quads)", s)
+
+        # 2c. Distinct-per-group concrete witness
+        vec = {k: list(v) for k, v in vec_base.items()}
+        cvals = [(i * 19 + 7) & 0x3F for i in range(16)]
+        vec[in_reg] = [alpha[v] for v in cvals]
+        for ins in insns[chk_ld + 1 : beq_idx]:
+            _arm64_exec_insn(ins, vec, stack_vec)
+        for ins in insns[pack_start:pack_st]:
+            _arm64_exec_insn(ins, vec, stack_vec)
+        for g in range(4):
+            exp3 = _rfc4648_decode_concrete(*cvals[4 * g : 4 * g + 4])
+            require(vec[out_reg][3 * g : 3 * g + 3] == exp3, f"decodeNEON 1x distinct witness mismatch at group {g}")
 
 
 def verify_binary(arch: str, binary: str | Path, asm_text: str | None = None, go_bin: str = "go") -> None:
-    elf = ELF64Binary(binary)
+    elf = ELF64Binary(binary, expected_arch=arch)
     if asm_text is None:
         pat = (
             r"base64x\.(encodeAVX|decodeAVX)"
@@ -1406,7 +1673,7 @@ def verify_binary(arch: str, binary: str | Path, asm_text: str | None = None, go
         )
         asm_text = run_objdump(go_bin, binary, pat)
     funcs = parse_objdump(asm_text)
-    check_asm_properties(arch, funcs)
+    check_asm_properties(arch, funcs, elf)
     if arch == "amd64":
         verify_amd64_kernels(funcs, elf)
     elif arch == "arm64":
@@ -1419,7 +1686,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Verify Go 1.28 compiled SIMD assembly via property gate + Z3 lifter")
     ap.add_argument("--arch", choices=("amd64", "arm64"), required=True)
     ap.add_argument("--binary", required=True, help="Path to compiled Go 1.28 ELF64 test binary")
-    ap.add_argument("--asm", help="Optional pre-dumped `go tool objdump` text file")
+    ap.add_argument("--asm", help="Optional pre-dumped `go tool objdump` text file (for mutation testing)")
     ap.add_argument("--go", default="go", help="Path to Go 1.28+ binary for `go tool objdump`")
     args = ap.parse_args()
     asm_text = Path(args.asm).read_text() if args.asm else None

@@ -40,7 +40,7 @@ def run_mutations() -> None:
 
     # (name, target_file, old, new, replace_all, expected_error_substring)
     mutations = [
-        ("corrupt avx2DecPack both lanes", "simd", "2, 1, 0, 6, 5, 4,", "0, 1, 2, 6, 5, 4,", True, "AVX2 full 32B decode pack+perm mismatch"),
+        ("corrupt avx2DecPack both lanes", "simd", "2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -128,", "0, 1, 2, 6, 5, 4, 10, 9, 8, 14, 13, 12, -128,", True, "AVX2 full 32B decode pack+perm mismatch"),
         ("corrupt avx2DecPerm", "simd", "0, 1, 2, 4, 5, 6, 3, 7", "0, 1, 2, 3, 4, 5, 6, 7", False, "AVX2 full 32B decode pack+perm mismatch"),
         ("corrupt AVX-512 shift0 (Z3 sat)", "simd", "0x0006000A", "0x00060009", False, "AVX-512VBMI ShiftRight(VPSRLVW)+Mul unpack exact (all 2^24): got sat, expected unsat"),
         ("corrupt AVX2 mask0Lo (Z3 sat)", "simd", "0x0000FC00", "0x0000F800", False, "AVX2 (mask0Lo>>10 | mask0Hi>>6 | Mul) unpack exact (all 2^24): got sat, expected unsat"),
@@ -48,8 +48,8 @@ def run_mutations() -> None:
         ("corrupt decode madd1 high16 (Z3 sat)", "simd", "0x01400140", "0x01410140", True, "4x6->3B bit-packing exact (all 4 madd1 bytes): got sat, expected unsat"),
         ("corrupt AVX2 encode LUT (Z3 sat)", "simd", "71, 252, 252, 252,", "72, 252, 252, 252,", True, "AVX2 Encode LUT (Std) exact for all 64 symbols: got sat, expected unsat"),
         ("corrupt AVX2 special-byte delta (Z3 sat)", "simd", "uint8(0x2f), uint8(0xfd)", "uint8(0x2f), uint8(0xfe)", False, "AVX2 inverted-mask decode+validate (Std) exact: got sat, expected unsat"),
-        ("corrupt vbmiDecPack loop bound", "simd", "vbmiDecPack = func() [64]uint8 {\n\t\tvar a [64]uint8\n\t\tfor g := 0; g < 16; g++ {", "vbmiDecPack = func() [64]uint8 {\n\t\tvar a [64]uint8\n\t\tfor g := 0; g < 15; g++ {", False, "vbmiDecPack generator loop bound or formula changed"),
-        ("corrupt VBMI LUT sentinel 0x80->0 (Z3 sat)", "simd", "l0[i] = 0x80\n\t\tl1[i] = 0x80", "l0[i] = 0\n\t\tl1[i] = 0", False, "AVX-512VBMI VPERMI2B decode+validate (Std) exact: got sat, expected unsat"),
+        ("corrupt vbmiDecPack table entry", "simd", "2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 18, 17, 16, 22,", "2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 18, 17, 16, 23,", False, "vbmiDecPack table mismatch"),
+        ("corrupt VBMI LUT0Std sentinel 0x80->0x00 (Z3 sat)", "simd", "0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x3e,", "0x00, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x3e,", False, "AVX-512VBMI VPERMI2B decode+validate (Std) exact: got sat, expected unsat"),
         ("weaken encodeAVX512VBMI 4x guard 208->192 (Z3 sat)", "simd", "for si+208 <= n {", "for si+192 <= n {", False, "encodeAVX512VBMI 4x: source guard => physical load/store in-bounds & strict progress: got sat, expected unsat"),
         ("weaken decodeAVX512VBMI 4x out guard 208->192 (Z3 sat)", "simd", "for si+256 <= n && di+208 <= dn {", "for si+256 <= n && di+192 <= dn {", False, "decodeAVX512VBMI 4x: source guard => physical load/store in-bounds & strict progress: got sat, expected unsat"),
         ("corrupt unescapeJSONChar case 'r'", "simd", "return '\\r', pos + 1", "return '!', pos + 1", False, "Go unescapeJSONChar changed"),

@@ -190,11 +190,13 @@ def verify_source(src: str, sha: str = "", commit: str = "", base64x_src: str | 
     std_et, std_delta = int(m_std_et.group(1), 16), int(m_std_et.group(2), 16)
     url_et, url_delta = int(m_url_et.group(1), 16), int(m_url_et.group(2), 16)
 
-    # 0d. Extract VBMI LUT sentinel value & loop guard thresholds directly from Go source
-    m_vbmi_sent = re.search(r"l0\[i\]\s*=\s*(0x[0-9a-fA-F]+|\d+)\s*\n\s*l1\[i\]\s*=\s*(0x[0-9a-fA-F]+|\d+)", src)
-    require(m_vbmi_sent is not None, "Could not extract buildVBMIDecLUT sentinel values")
-    vbmi_sent0 = int(m_vbmi_sent.group(1), 0)
-    vbmi_sent1 = int(m_vbmi_sent.group(2), 0)
+    # 0d. Extract compile-time VBMI tables & loop guard thresholds directly from Go source
+    vbmi_enc_shuf = parse_go_array(src, "vbmiEncShuf", 64)
+    vbmi_dec_pack = parse_go_array(src, "vbmiDecPack", 64)
+    vbmi_dec_lut0_std = parse_go_array(src, "vbmiDecLUT0Std", 64)
+    vbmi_dec_lut1_std = parse_go_array(src, "vbmiDecLUT1Std", 64)
+    vbmi_dec_lut0_url = parse_go_array(src, "vbmiDecLUT0URL", 64)
+    vbmi_dec_lut1_url = parse_go_array(src, "vbmiDecLUT1URL", 64)
 
     def extract_int_guard(pattern: str, label: str) -> int:
         m = re.search(pattern, src, re.S)
@@ -228,26 +230,16 @@ def verify_source(src: str, sha: str = "", commit: str = "", base64x_src: str | 
     ]:
         require(arr[:16] == arr[16:], f"{nm} upper/lower 128-bit lanes do not match")
 
-    # 0f. Verify vbmiEncShuf and vbmiDecPack generator loop bounds & formulas in source
-    require(re.search(r"vbmiEncShuf\s*=\s*func\(\)\s*\[64\]uint8\s*\{[^}]*for\s+g\s*:=\s*0;\s*g\s*<\s*16;\s*g\+\+", src, re.S) is not None and
-            re.search(r"a\[4\*g\+0\]\s*=\s*uint8\(3\*g\s*\+\s*1\)", src) is not None and
-            re.search(r"a\[4\*g\+1\]\s*=\s*uint8\(3\*g\s*\+\s*0\)", src) is not None and
-            re.search(r"a\[4\*g\+2\]\s*=\s*uint8\(3\*g\s*\+\s*2\)", src) is not None and
-            re.search(r"a\[4\*g\+3\]\s*=\s*uint8\(3\*g\s*\+\s*1\)", src) is not None,
-            "vbmiEncShuf generator loop bound or formula changed")
-    require(re.search(r"vbmiDecPack\s*=\s*func\(\)\s*\[64\]uint8\s*\{[^}]*for\s+g\s*:=\s*0;\s*g\s*<\s*16;\s*g\+\+", src, re.S) is not None and
-            re.search(r"a\[3\*g\+0\]\s*=\s*uint8\(4\*g\s*\+\s*2\)", src) is not None and
-            re.search(r"a\[3\*g\+1\]\s*=\s*uint8\(4\*g\s*\+\s*1\)", src) is not None and
-            re.search(r"a\[3\*g\+2\]\s*=\s*uint8\(4\*g\s*\+\s*0\)", src) is not None,
-            "vbmiDecPack generator loop bound or formula changed")
-
-    vbmi_enc_shuf = []
+    # 0f. Verify source-extracted vbmiEncShuf and vbmiDecPack tables exactly
+    expected_vbmi_enc_shuf = []
     for g in range(16):
-        vbmi_enc_shuf.extend([3 * g + 1, 3 * g + 0, 3 * g + 2, 3 * g + 1])
-    vbmi_dec_pack = []
+        expected_vbmi_enc_shuf.extend([3 * g + 1, 3 * g + 0, 3 * g + 2, 3 * g + 1])
+    expected_vbmi_dec_pack = []
     for g in range(16):
-        vbmi_dec_pack.extend([4 * g + 2, 4 * g + 1, 4 * g + 0])
-    vbmi_dec_pack.extend([0] * 16)
+        expected_vbmi_dec_pack.extend([4 * g + 2, 4 * g + 1, 4 * g + 0])
+    expected_vbmi_dec_pack.extend([0] * 16)
+    require(vbmi_enc_shuf == expected_vbmi_enc_shuf, "vbmiEncShuf table mismatch")
+    require(vbmi_dec_pack == expected_vbmi_dec_pack, "vbmiDecPack table mismatch")
 
     print("  [OK] Bound source & extracted all tables, permutes, bitmasks, multipliers, and guards.")
 
@@ -321,17 +313,11 @@ def verify_source(src: str, sha: str = "", commit: str = "", base64x_src: str | 
 
     # --- 3. AVX-512VBMI Decode + Full 64B Packing + Non-Saturation ---
     print("\n=== 3. AVX-512VBMI Decode, Full 64B Pack & Non-Saturation ===")
-    for name, alph_str in [("Std", RFC_STD), ("URL", RFC_URL)]:
+    for name, alph_str, lut0, lut1 in [
+        ("Std", RFC_STD, vbmi_dec_lut0_std, vbmi_dec_lut1_std),
+        ("URL", RFC_URL, vbmi_dec_lut0_url, vbmi_dec_lut1_url),
+    ]:
         spec = rfc_dec_spec(alph_str)
-        # Verify Go's buildVBMIDecLUT logic using source-extracted sentinel values
-        lut0 = [vbmi_sent0] * 64
-        lut1 = [vbmi_sent1] * 64
-        for idx_i, ch in enumerate(alph_str):
-            b = ord(ch)
-            if b < 64:
-                lut0[b] = idx_i
-            else:
-                lut1[b - 64] = idx_i
         c = z.BitVec("c", 8)
         lut128 = lut0 + lut1
         v = bv_table(lut128, c & 0x7F)

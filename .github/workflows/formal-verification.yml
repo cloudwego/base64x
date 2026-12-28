@@ -8,6 +8,7 @@ permissions:
 jobs:
   z3-proof:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
 
@@ -22,10 +23,10 @@ jobs:
         run: pip install -r verification/requirements.txt
 
       - name: Run Z3 SMT & FSM Verification
-        run: python3 verification/prove_simd.py
+        run: python3 -O verification/prove_simd.py
 
       - name: Run Proof Mutation Tests
-        run: python3 verification/test_mutations.py
+        run: python3 -O verification/test_mutations.py
 
       - name: Set up Go 1.28 RC (for compiled assembly verification)
         uses: actions/setup-go@v6
@@ -34,15 +35,15 @@ jobs:
 
       - name: Build Go 1.28 AMD64 & ARM64 test binaries
         run: |
-          GOOS=linux GOARCH=amd64 go test -c -o /tmp/base64x_amd64.test .
-          GOOS=linux GOARCH=arm64 go test -c -o /tmp/base64x_arm64.test .
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test -c -o /tmp/base64x_amd64.test .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go test -c -o /tmp/base64x_arm64.test .
 
       - name: Run Compiled Assembly Property Gate & Z3 Lifter (AMD64 + ARM64)
         run: |
-          python3 verification/verify_asm.py --arch amd64 --binary /tmp/base64x_amd64.test
-          python3 verification/verify_asm.py --arch arm64 --binary /tmp/base64x_arm64.test
+          python3 -O verification/verify_asm.py --arch amd64 --binary /tmp/base64x_amd64.test
+          python3 -O verification/verify_asm.py --arch arm64 --binary /tmp/base64x_arm64.test
 
       - name: Run Compiled Assembly Mutation Tests (AMD64 + ARM64)
         run: |
-          python3 verification/test_asm_mutations.py --arch amd64 --binary /tmp/base64x_amd64.test
-          python3 verification/test_asm_mutations.py --arch arm64 --binary /tmp/base64x_arm64.test
+          python3 -O verification/test_asm_mutations.py --arch amd64 --binary /tmp/base64x_amd64.test
+          python3 -O verification/test_asm_mutations.py --arch arm64 --binary /tmp/base64x_arm64.test

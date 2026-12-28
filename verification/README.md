@@ -40,27 +40,38 @@ in GitHub Actions (`.github/workflows/formal-verification.yml`).
 6. **Compiled assembly property gate & Z3 kernel lifter (`verify_asm.py`, `test_asm_mutations.py`)**:
    operates directly on Go 1.28+ compiled ELF64 test binaries (`GOARCH=amd64`
    and `GOARCH=arm64`) and their `go tool objdump` disassembly:
-   - **Tier 1 (Property Gate)**: enforces AVX2 ISA purity (zero `ZMM`/`K`
-     registers and zero AVX-512/EVEX mnemonics in `encodeAVX2`/`decodeAVX2`),
-     zero heap allocations / `runtime.memmove` calls across all 6 SIMD
-     functions, and mandatory hardware SIMD lowering & compiled loop strides.
-   - **Tier 2 (Straight-Line Assembly → Z3 Lifter)**: reads constant tables
-     directly from ELF `.rodata`/`.noptrdata` (and checks BSS `init()` symbol
-     bindings via `.symtab`), tracks prologue register/spill constants for both
-     Std and URL branches, and symbolically executes the actual compiled 1x
+   - **Tier 1 (Property Gate)**: enforces AVX2 ISA purity (zero EVEX `0x62`
+     prefix bytes, zero `ZMM`/`K`/`X16..31`/`Y16..31` registers, and zero
+     AVX-512 mnemonics in `encodeAVX2`/`decodeAVX2`), zero heap allocation
+     calls across all 6 SIMD functions (checked in both `objdump` and raw ELF
+     `VZEROUPPER`+`CALL` bytes; variable-length stack tail copies may emit
+     `runtime.memmove`), and mandatory hardware SIMD lowering & exact 1x/4x
+     compiled loop strides.
+   - **Tier 2 (CFG-Aware 1x Assembly → Z3 Lifter)**: reads ALL constant tables
+     directly from file-backed ELF `.rodata`/`.noptrdata` segments (zero
+     Python-reconstructed BSS tables), verifies `urlEncoding` bit-0 dispatch
+     (`BTL $0x0` / `TBZ $0`), walks a real CFG path to each 1x kernel entry
+     (hard-failing if unreachable), and symbolically executes the compiled 1x
      SIMD instructions for all 6 kernels (`encodeAVX512VBMI`, `encodeAVX2`,
-     `decodeAVX512VBMI`, `decodeAVX2`, `encodeNEON`, `decodeNEON`) in Z3
-     BitVecs (18 proofs total), guarded by 11 targeted assembly mutation tests.
+     `decodeAVX512VBMI`, `decodeAVX2`, `encodeNEON`, `decodeNEON`, Std + URL)
+     across **all output groups** (plus distinct-per-group witnesses and full
+     error-reduction checks `KMOVQ`+`TESTQ`, `VPMOVMSKB`+`TESTL`, NEON
+     `VMOV D[0]/D[1]`+`ORR`+`TST`), guarded by 18 targeted assembly & ELF
+     mutation tests.
 
 ## Trusted Computing Base (TCB) & Dynamic Testing
 
 `prove_simd.py` verifies source-extracted algorithms, constants, and loop
-bounds; `verify_asm.py` removes Go compiler lowering of the 1x SIMD kernel
-instructions from the TCB by lifting the actual compiled assembly into Z3.
-Full-function control flow, ABI/stack frames, and runtime memory safety are
-covered by dynamic regression tests (`base64x_guardpage_linux_amd64_test.go`
-and `base64x_guardpage_linux_arm64_test.go` with `PROT_NONE` guard pages,
-sentinel/in-place tests, and `go test -race`) in `.github/workflows/simd.yml`.
+bounds; `verify_asm.py` verifies the compiled 1x SIMD kernels (all output groups,
+constants, and scalar error reductions) directly from the ELF64 binary and its
+disassembly. What remains outside the compiled-assembly Z3 proof (TCB):
+4x-unrolled loops and masked/stack tails (covered by `prove_simd.py` + dynamic
+differential tests), full-function control flow/ABI/stack frames, `go tool objdump`,
+and Z3 itself. Runtime memory safety across all paths (4x, 1x, tails, scalar)
+is enforced by Linux `PROT_NONE` guard-page tests
+(`base64x_guardpage_linux_amd64_test.go` and
+`base64x_guardpage_linux_arm64_test.go`), sentinel/in-place tests, and
+`go test -race` in `.github/workflows/simd.yml`.
 
 ## Local Execution
 
