@@ -16,6 +16,8 @@
 
 package base64x
 
+import "encoding/base64"
+
 // An Encoding is a radix 64 encoding/decoding scheme, defined by a
 // 64-character alphabet. The most common encoding is the "base64"
 // encoding defined in RFC 4648 and used in MIME (RFC 2045) and PEM
@@ -127,11 +129,16 @@ func (self Encoding) Decode(out []byte, src []byte) (int, error) {
 	}
 }
 
-// DecodeUnsafe behaves like Decode, except it does NOT check if
-// out is large enough to contain the decoded result.
+// DecodeUnsafe behaves like Decode, except that it appends to out
+// (between len(out) and cap(out)) and, instead of panicking, returns
+// base64.CorruptInputError without writing anything when that space is
+// smaller than DecodedLen(len(src)).
 //
 // It will also update the length of out.
 func (self Encoding) DecodeUnsafe(out *[]byte, src []byte) (int, error) {
+	if self.DecodedLen(len(src)) > cap(*out)-len(*out) {
+		return 0, base64.CorruptInputError(len(src))
+	}
 	return decode(out, src, int(self)|archFlags)
 }
 
@@ -154,6 +161,6 @@ func (self Encoding) DecodedLen(n int) int {
 	if (self & _MODE_RAW) == 0 {
 		return n / 4 * 3
 	} else {
-		return n * 6 / 8
+		return n/4*3 + n%4*6/8
 	}
 }

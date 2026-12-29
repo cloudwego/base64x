@@ -52,7 +52,23 @@ for arc in "${CPU_ARCS[@]}"; do
 
         # Execute asm2asm tool
         python3 $TOOL_DIR/asm2asm.py -r $out_dir/${base_name}.go $asm_file
+
+        # Normalize portable build tags on asm2asm-generated files.
+        for gen_file in "$out_dir/${base_name}_subr.go" "$out_dir/${base_name}_text_amd64.go"; do
+            python3 -c '
+import sys
+p = sys.argv[1]
+with open(p, "r") as f:
+    lines = f.readlines()
+if lines and lines[0].startswith("// +build "):
+    lines[0] = "//go:build amd64 && !noasm && !appengine\n// +build amd64,!noasm,!appengine\n\n"
+with open(p, "w") as f:
+    f.writelines(lines)
+' "$gen_file"
+        done
     done
+
+    gofmt -w "$out_dir"/*.go
 
     ((i=i+1))
 

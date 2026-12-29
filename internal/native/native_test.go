@@ -76,3 +76,26 @@ func TestDecoderRecover(t *testing.T) {
 		B64Decode(&out, nil, 5, 0)
 	})
 }
+
+func TestB64DecodeBoundsDirect(t *testing.T) {
+	src := make([]byte, 64)
+	for i := 0; i < len(src); i += 4 {
+		copy(src[i:], "QUJD")
+	}
+
+	var nilOut []byte
+	if n := B64Decode(&nilOut, unsafe.Pointer(&src[0]), len(src), 0); n >= 0 {
+		t.Fatalf("B64Decode into nil buffer succeeded with n=%d", n)
+	}
+	if len(nilOut) != 0 {
+		t.Fatalf("B64Decode into nil buffer mutated len=%d", len(nilOut))
+	}
+
+	small := make([]byte, 0, 8)
+	if n := B64Decode(&small, unsafe.Pointer(&src[0]), len(src), 0); n >= 0 {
+		t.Fatalf("B64Decode into small buffer succeeded with n=%d", n)
+	}
+	if len(small) != 0 {
+		t.Fatalf("B64Decode into small buffer mutated len=%d", len(small))
+	}
+}
